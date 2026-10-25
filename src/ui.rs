@@ -45,8 +45,8 @@ pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Nemuru")
-            .with_inner_size([500.0, 900.0])
-            .with_min_inner_size([440.0, 640.0])
+            .with_inner_size([440.0, 680.0])
+            .with_min_inner_size([380.0, 520.0])
             .with_icon(icon),
         persistence_path: None,
         ..Default::default()
@@ -122,9 +122,15 @@ impl SleepApp {
         apply_look(&cc.egui_ctx);
         let mut config = AppConfig::load_or_default().unwrap_or_default();
         config.run_at_startup = crate::startup::is_enabled();
-        let tray = Tray::install().map_err(|err| log::warn!("barre des tâches : {err}")).ok();
+        let ctx = cc.egui_ctx.clone();
+        let mut session = Session::new();
+        let ctx_session = ctx.clone();
+        session.set_repaint(move || {
+            ctx_session.request_repaint();
+        });
+        let tray = Tray::install(&ctx).map_err(|err| log::warn!("barre des tâches : {err}")).ok();
         Self {
-            session: Session::new(),
+            session,
             display,
             minutes: config.duration_minutes.to_string(),
             late: config.late_fade_minutes.to_string(),
@@ -442,18 +448,28 @@ impl SleepApp {
             }
         }
         while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            if let tray_icon::TrayIconEvent::Click {
-                button: tray_icon::MouseButton::Left,
-                button_state: tray_icon::MouseButtonState::Up,
-                ..
-            } = event
-            {
-                open = true;
+            match event {
+                tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                }
+                | tray_icon::TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                } => {
+                    open = true;
+                }
+                _ => {}
             }
         }
         if open {
             self.window_shown = true;
+            if !self.session.is_active() {
+                self.tucked = false;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if cancel {
@@ -1218,6 +1234,10 @@ fn pairing_slots(code: &str) -> String {
 
 impl eframe::App for SleepApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.session.poll();
+        if (ctx.zoom_factor() - 0.8).abs() > 0.001 {
+            ctx.set_zoom_factor(0.8);
+        }
         self.poll_discover();
         self.poll_pairing();
         self.poll_tv();
@@ -1244,10 +1264,6 @@ impl eframe::App for SleepApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         } else if !active && self.tucked {
             self.tucked = false;
-            if !self.window_shown {
-                self.window_shown = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            }
         }
 
         if ctx.input(|input| input.viewport().close_requested()) {
@@ -1313,7 +1329,7 @@ impl eframe::App for SleepApp {
 }
 
 impl Tray {
-    fn install() -> anyhow::Result<Self> {
+    fn install(ctx: &egui::Context) -> anyhow::Result<Self> {
         use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
         let _ = MenuEvent::receiver();
         let menu = Menu::new();
@@ -1330,9 +1346,20 @@ impl Tray {
         let icon = tray_icon::Icon::from_rgba(rgba, 32, 32)?;
         let tray_icon = tray_icon::TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("Nemuru")
             .with_icon(icon)
             .build()?;
+
+        let ctx_clone = ctx.clone();
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |_event| {
+            ctx_clone.request_repaint();
+        }));
+        let ctx_clone2 = ctx.clone();
+        tray_icon::menu::MenuEvent::set_event_handler(Some(move |_event| {
+            ctx_clone2.request_repaint();
+        }));
+
         Ok(Self {
             icon: tray_icon,
             cancel,
@@ -1375,6 +1402,7 @@ fn install_fonts(ctx: &egui::Context) -> egui::FontFamily {
 }
 
 fn apply_look(ctx: &egui::Context) {
+    ctx.set_zoom_factor(0.8);
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 8.0);

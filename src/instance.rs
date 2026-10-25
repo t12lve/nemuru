@@ -21,7 +21,7 @@ pub fn acquire() -> bool {
             );
             return false;
         }
-        std::mem::forget(handle);
+        let _ = handle;
         true
     }
 }

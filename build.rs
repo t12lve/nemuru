@@ -23,7 +23,9 @@ fn main() {
             res.set_icon(&ico_path.to_string_lossy());
         }
         res.set("ProductName", "Nemuru");
-        res.set("FileDescription", "Baisse du volume puis veille de l'ordinateur");
+        res.set("FileDescription", "Nemuru");
+        res.set("InternalName", "nemuru");
+        res.set("OriginalFilename", "nemuru.exe");
         res.set("LegalCopyright", "Copyright (C) 2026");
         let _ = res.compile();
     }

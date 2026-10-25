@@ -52,6 +52,7 @@ pub struct Session {
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    repaint: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 }
 
 impl Session {
@@ -63,6 +64,32 @@ impl Session {
             })),
             cancel: Arc::new(AtomicBool::new(false)),
             thread: None,
+            repaint: None,
+        }
+    }
+
+    pub fn set_repaint(&mut self, repaint: impl Fn() + Send + Sync + 'static) {
+        self.repaint = Some(Arc::new(repaint));
+    }
+
+    pub fn poll(&mut self) {
+        if let Some(thread) = &self.thread {
+            if thread.is_finished() {
+                if let Some(handle) = self.thread.take() {
+                    let _ = handle.join();
+                }
+                let mut shared = lock(&self.shared);
+                if matches!(shared.view.phase, Phase::Running | Phase::Finishing) {
+                    shared.view.phase = Phase::Idle;
+                    shared.view.cancellable = false;
+                    shared.view.remaining = Duration::ZERO;
+                    shared.saved = None;
+                }
+                drop(shared);
+                if let Some(r) = &self.repaint {
+                    r();
+                }
+            }
         }
     }
 
@@ -71,6 +98,11 @@ impl Session {
     }
 
     pub fn is_active(&self) -> bool {
+        if let Some(thread) = &self.thread {
+            if thread.is_finished() {
+                return false;
+            }
+        }
         matches!(self.view().phase, Phase::Running | Phase::Finishing)
     }
 
@@ -101,9 +133,10 @@ impl Session {
         let saved = lock(&self.shared).saved;
         let shared = Arc::clone(&self.shared);
         let cancel = Arc::clone(&self.cancel);
+        let repaint = self.repaint.clone();
         self.thread = std::thread::Builder::new()
             .name("nemuru".into())
-            .spawn(move || worker(config, saved, cancel, shared))
+            .spawn(move || worker(config, saved, cancel, shared, repaint))
             .ok();
     }
 
@@ -164,6 +197,7 @@ fn worker(
     restore_first: Option<SavedAudio>,
     cancel: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
+    repaint: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 ) {
     let audio = AudioController::new().ok();
     if let (Some(audio), Some(previous)) = (audio.as_ref(), restore_first) {
@@ -179,6 +213,7 @@ fn worker(
         set_notice(
             &shared,
             "Le volume Windows est inaccessible. La veille aura quand même lieu.",
+            repaint.as_ref(),
         );
     }
 
@@ -191,6 +226,7 @@ fn worker(
         late,
         &cancel,
         &shared,
+        repaint.as_ref(),
     );
     power::keep_awake(false);
 
@@ -207,7 +243,7 @@ fn worker(
             if let Some(note) = tv_note {
                 text.push_str(&note);
             }
-            finish_idle(&shared, &text);
+            finish_idle(&shared, &text, repaint.as_ref());
         }
         Outcome::Finished => {
             if let Some(audio) = audio.as_ref() {
@@ -224,7 +260,7 @@ fn worker(
                     "Annulé."
                 });
                 text.push_str(&tv_note);
-                finish_idle(&shared, &text);
+                finish_idle(&shared, &text, repaint.as_ref());
                 return;
             }
 
@@ -234,7 +270,7 @@ fn worker(
                 SleepAction::Hibernate => "Hibernation.",
                 SleepAction::Sleep => "Mise en veille.",
             };
-            set_phase(&shared, Phase::Finishing, closing);
+            set_phase(&shared, Phase::Finishing, closing, repaint.as_ref());
             {
                 let mut shared = lock(&shared);
                 shared.view.cancellable = false;
@@ -260,6 +296,10 @@ fn worker(
                     shared.view.cancellable = false;
                     shared.view.volume_percent = if saved.is_some() { Some(0) } else { None };
                     shared.view.notice = notice;
+                    drop(shared);
+                    if let Some(r) = &repaint {
+                        r();
+                    }
                 }
                 SleepAction::Shutdown => {
                     if let Err(err) = action_result {
@@ -269,6 +309,7 @@ fn worker(
                         finish_idle(
                             &shared,
                             &format!("L'arrêt a échoué ({err}). Le volume est rétabli.{tv_note}"),
+                            repaint.as_ref(),
                         );
                     }
                 }
@@ -293,7 +334,7 @@ fn worker(
                         }
                     };
                     text.push_str(&tv_note);
-                    finish_idle(&shared, &text);
+                    finish_idle(&shared, &text, repaint.as_ref());
                 }
             }
         }
@@ -313,6 +354,7 @@ fn countdown(
     late: f32,
     cancel: &AtomicBool,
     shared: &Arc<Mutex<Shared>>,
+    repaint: Option<&Arc<dyn Fn() + Send + Sync + 'static>>,
 ) -> (Outcome, Option<String>) {
     let started = Instant::now();
     let mut anchor = saved.map(|s| s.volume).unwrap_or(1.0);
@@ -326,7 +368,7 @@ fn countdown(
         let elapsed = started.elapsed();
         let remaining = total.saturating_sub(elapsed);
         if config.google_tv_enabled && tv.is_none() && remaining <= crate::google_tv::LEAD {
-            set_notice(shared, "Extinction de la télé.");
+            set_notice(shared, "Extinction de la télé.", repaint);
             let config = config.clone();
             if let Ok(handle) = std::thread::Builder::new()
                 .name("google-tv".into())
@@ -336,7 +378,7 @@ fn countdown(
             }
         }
         if elapsed >= total {
-            publish(shared, Duration::ZERO, total, Some(0));
+            publish(shared, Duration::ZERO, total, Some(0), repaint);
             return (Outcome::Finished, join_tv(tv));
         }
         let progress = elapsed.as_secs_f32() / total.as_secs_f32();
@@ -357,7 +399,7 @@ fn countdown(
         } else {
             None
         };
-        publish(shared, total.saturating_sub(elapsed), total, percent);
+        publish(shared, total.saturating_sub(elapsed), total, percent, repaint);
         std::thread::sleep(Duration::from_millis(250));
     }
 }
@@ -380,26 +422,56 @@ fn run_tv(config: &AppConfig) -> anyhow::Result<()> {
     runtime.block_on(tv.turn_off())
 }
 
-fn publish(shared: &Mutex<Shared>, remaining: Duration, total: Duration, volume_percent: Option<u8>) {
+fn publish(
+    shared: &Mutex<Shared>,
+    remaining: Duration,
+    total: Duration,
+    volume_percent: Option<u8>,
+    repaint: Option<&Arc<dyn Fn() + Send + Sync + 'static>>,
+) {
     let mut shared = lock(shared);
     if shared.view.phase == Phase::Running {
         shared.view.remaining = remaining;
         shared.view.total = total;
         shared.view.volume_percent = volume_percent;
     }
+    drop(shared);
+    if let Some(r) = repaint {
+        r();
+    }
 }
 
-fn set_notice(shared: &Mutex<Shared>, notice: &str) {
+fn set_notice(
+    shared: &Mutex<Shared>,
+    notice: &str,
+    repaint: Option<&Arc<dyn Fn() + Send + Sync + 'static>>,
+) {
     lock(shared).view.notice = notice.to_string();
+    if let Some(r) = repaint {
+        r();
+    }
 }
 
-fn set_phase(shared: &Mutex<Shared>, phase: Phase, notice: &str) {
+fn set_phase(
+    shared: &Mutex<Shared>,
+    phase: Phase,
+    notice: &str,
+    repaint: Option<&Arc<dyn Fn() + Send + Sync + 'static>>,
+) {
     let mut shared = lock(shared);
     shared.view.phase = phase;
     shared.view.notice = notice.to_string();
+    drop(shared);
+    if let Some(r) = repaint {
+        r();
+    }
 }
 
-fn finish_idle(shared: &Mutex<Shared>, notice: &str) {
+fn finish_idle(
+    shared: &Mutex<Shared>,
+    notice: &str,
+    repaint: Option<&Arc<dyn Fn() + Send + Sync + 'static>>,
+) {
     let mut shared = lock(shared);
     shared.saved = None;
     shared.view.phase = Phase::Idle;
@@ -407,4 +479,8 @@ fn finish_idle(shared: &Mutex<Shared>, notice: &str) {
     shared.view.volume_percent = None;
     shared.view.remaining = Duration::ZERO;
     shared.view.notice = notice.to_string();
+    drop(shared);
+    if let Some(r) = repaint {
+        r();
+    }
 }

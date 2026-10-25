@@ -2,7 +2,7 @@
 ; Les chemins sont relatifs à ce fichier (dossier installer/).
 
 #define MyAppName "Nemuru"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.4.1"
 #define MyAppPublisher "Nemuru"
 #define MyAppExeName "nemuru.exe"
 
@@ -21,7 +21,7 @@ SetupIconFile=app_icon.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 
 [Languages]

@@ -52,6 +52,7 @@ pub fn start_pairing(ip: &str) -> Result<PairSession> {
 }
 
 impl PairSession {
+    #[allow(dead_code)]
     pub fn submit(&self, code: &str) {
         let _ = self.code_tx.send(code.trim().to_string());
     }

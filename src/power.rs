@@ -67,6 +67,7 @@ impl PowerController {
     }
 
     pub fn sleep() -> Result<()> {
+        Self::enable_shutdown_privilege();
         unsafe {
             let res = SetSuspendState(false, false, false);
             if res.as_bool() {
@@ -78,6 +79,7 @@ impl PowerController {
     }
 
     pub fn hibernate() -> Result<()> {
+        Self::enable_shutdown_privilege();
         unsafe {
             let res = SetSuspendState(true, false, false);
             if res.as_bool() {
@@ -87,6 +89,33 @@ impl PowerController {
             }
         }
     }
+
+fn enable_shutdown_privilege() {
+    unsafe {
+        use windows::Win32::Security::{
+            AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
+            TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, SE_PRIVILEGE_ENABLED,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows::core::w;
+
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token).is_ok() {
+            let mut luid = windows::Win32::Foundation::LUID::default();
+            if LookupPrivilegeValueW(None, w!("SeShutdownPrivilege"), &mut luid).is_ok() {
+                let privs = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let _ = AdjustTokenPrivileges(token, false, Some(&privs), 0, None, None);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(token);
+        }
+    }
+}
 
     pub fn turn_off_screens() -> Result<()> {
         unsafe {

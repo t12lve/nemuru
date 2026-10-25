@@ -28,6 +28,9 @@ set "INNO_PATH=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 if not exist "%INNO_PATH%" (
     set "INNO_PATH=C:\Program Files\Inno Setup 6\ISCC.exe"
 )
+if not exist "%INNO_PATH%" (
+    set "INNO_PATH=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
+)
 
 if exist "%INNO_PATH%" (
     echo [3/3] Creation de l'installeur Windows .exe avec Inno Setup...
@@ -36,7 +39,7 @@ if exist "%INNO_PATH%" (
         echo.
         echo ========================================================
         echo   SUCCES ! Installeur disponible dans :
-        echo   dist-installer\Nemuru_Setup_v1.4.0.exe
+        echo   dist-installer\Nemuru_Setup_v1.4.1.exe
         echo ========================================================
     )
 ) else (
