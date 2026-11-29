@@ -156,6 +156,7 @@ struct SleepApp {
     about_open: bool,
     menu_open: bool,
     active_field: Option<ActiveField>,
+    field_replace: bool,
     tray: Option<Tray>,
     window_shown: bool,
     tucked: bool,
@@ -251,6 +252,7 @@ impl SleepApp {
             about_open: false,
             menu_open: false,
             active_field: None,
+            field_replace: false,
             tray,
             window_shown: true,
             tucked: false,
@@ -399,6 +401,7 @@ impl SleepApp {
         let base = self.parsed_minutes().unwrap_or(45) as i64;
         let next = (base + delta).clamp(1, 480) as u64;
         self.minutes = next.to_string();
+        self.field_replace = false;
         self.error.clear();
         self.persist();
     }
@@ -408,6 +411,7 @@ impl SleepApp {
         let base = self.parsed_late().unwrap_or(10) as i64;
         let next = (base + delta).clamp(1, max_late as i64) as u64;
         self.late = next.to_string();
+        self.field_replace = false;
         self.error.clear();
         self.persist();
     }
@@ -864,6 +868,7 @@ impl SleepApp {
                     return;
                 }
                 "backspace" => {
+                    self.field_replace = false;
                     match field {
                         ActiveField::Minutes => {
                             self.minutes.pop();
@@ -917,17 +922,29 @@ impl SleepApp {
                         if let Some(text) = item.text() {
                             match field {
                                 ActiveField::Minutes => {
+                                    if self.field_replace {
+                                        self.minutes.clear();
+                                        self.field_replace = false;
+                                    }
                                     self.minutes.push_str(&text);
                                     keep_digits(&mut self.minutes);
                                     self.error.clear();
                                     self.persist();
                                 }
                                 ActiveField::Late => {
+                                    if self.field_replace {
+                                        self.late.clear();
+                                        self.field_replace = false;
+                                    }
                                     self.late.push_str(&text);
                                     keep_digits(&mut self.late);
                                     self.persist();
                                 }
                                 ActiveField::Ip => {
+                                    if self.field_replace {
+                                        self.ip.clear();
+                                        self.field_replace = false;
+                                    }
                                     self.ip.push_str(text.trim());
                                     self.error.clear();
                                     self.mac.clear();
@@ -951,11 +968,11 @@ impl SleepApp {
                             match field {
                                 ActiveField::Minutes => {
                                     for ch in typed.chars() {
-                                        if let Some(d) = duration_digit(ch) {
-                                            if self.minutes.len() < 3 {
-                                                self.minutes.push(d);
-                                            }
-                                        }
+                                        type_duration_digit(
+                                            &mut self.minutes,
+                                            &mut self.field_replace,
+                                            ch,
+                                        );
                                     }
                                     keep_digits(&mut self.minutes);
                                     self.error.clear();
@@ -965,11 +982,11 @@ impl SleepApp {
                                 }
                                 ActiveField::Late => {
                                     for ch in typed.chars() {
-                                        if let Some(d) = duration_digit(ch) {
-                                            if self.late.len() < 3 {
-                                                self.late.push(d);
-                                            }
-                                        }
+                                        type_duration_digit(
+                                            &mut self.late,
+                                            &mut self.field_replace,
+                                            ch,
+                                        );
                                     }
                                     keep_digits(&mut self.late);
                                     self.persist();
@@ -977,6 +994,10 @@ impl SleepApp {
                                 ActiveField::Ip => {
                                     for ch in typed.chars() {
                                         if ch.is_ascii_hexdigit() || ch == '.' || ch == ':' {
+                                            if self.field_replace {
+                                                self.ip.clear();
+                                                self.field_replace = false;
+                                            }
                                             if self.ip.len() < 45 {
                                                 self.ip.push(ch);
                                             }
@@ -1311,7 +1332,9 @@ impl SleepApp {
                         cx.listener(|this, _, window, cx| {
                             window.focus(&this.focus_handle);
                             this.active_field = Some(ActiveField::Minutes);
+                            this.field_replace = true;
                             this.menu_open = false;
+                            cx.stop_propagation();
                             cx.notify();
                         }),
                     ),
@@ -1416,7 +1439,9 @@ impl SleepApp {
                                 cx.listener(|this, _, window, cx| {
                                     window.focus(&this.focus_handle);
                                     this.active_field = Some(ActiveField::Late);
+                                    this.field_replace = true;
                                     this.menu_open = false;
+                                    cx.stop_propagation();
                                     cx.notify();
                                 }),
                             ),
@@ -1526,7 +1551,9 @@ impl SleepApp {
                         cx.listener(|this, _, window, cx| {
                             window.focus(&this.focus_handle);
                             this.active_field = Some(ActiveField::Ip);
+                            this.field_replace = true;
                             this.menu_open = false;
+                            cx.stop_propagation();
                             cx.notify();
                         }),
                     ),
@@ -2807,6 +2834,18 @@ fn keep_digits(text: &mut String) {
     }
 }
 
+fn type_duration_digit(value: &mut String, replace: &mut bool, ch: char) {
+    if let Some(digit) = duration_digit(ch) {
+        if *replace {
+            value.clear();
+            *replace = false;
+        }
+        if value.len() < 3 {
+            value.push(digit);
+        }
+    }
+}
+
 fn duration_digit(ch: char) -> Option<char> {
     match ch {
         '0'..='9' => Some(ch),
@@ -2976,6 +3015,47 @@ mod digits {
         let mut text = String::from("éèçà");
         keep_digits(&mut text);
         assert_eq!(text, "279");
+    }
+
+    #[test]
+    fn digits_come_in_with_or_without_caps_lock() {
+        let without_caps: String = "&é\"'(-è_çà".chars().filter_map(duration_digit).collect();
+        let with_caps: String = "1234567890".chars().filter_map(duration_digit).collect();
+        let with_shift: String = "ÉÈÇÀ".chars().filter_map(duration_digit).collect();
+        assert_eq!(without_caps, "1234567890");
+        assert_eq!(with_caps, "1234567890");
+        assert_eq!(with_shift, "2790");
+    }
+
+    #[test]
+    fn first_digit_replaces_the_preset_value() {
+        let mut text = String::from("45");
+        let mut replace = true;
+        for ch in "é(".chars() {
+            super::type_duration_digit(&mut text, &mut replace, ch);
+        }
+        assert_eq!(text, "25");
+    }
+
+    #[test]
+    fn a_non_digit_keeps_the_value_selected() {
+        let mut text = String::from("45");
+        let mut replace = true;
+        super::type_duration_digit(&mut text, &mut replace, 'a');
+        assert_eq!(text, "45");
+        assert!(replace);
+        super::type_duration_digit(&mut text, &mut replace, '2');
+        assert_eq!(text, "2");
+    }
+
+    #[test]
+    fn typing_stops_at_three_digits() {
+        let mut text = String::new();
+        let mut replace = false;
+        for ch in "1234".chars() {
+            super::type_duration_digit(&mut text, &mut replace, ch);
+        }
+        assert_eq!(text, "123");
     }
 }
 
