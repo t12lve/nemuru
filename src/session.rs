@@ -7,10 +7,13 @@ use crate::config::AppConfig;
 use crate::fade;
 use crate::google_tv::GoogleTvController;
 use crate::power::{self, PowerController, SleepAction};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+const MAX_TOTAL_SECS: u64 = 480 * 60;
+const MIN_REMAINING_AFTER_ADJUST_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -51,6 +54,7 @@ struct Shared {
 pub struct Session {
     shared: Arc<Mutex<Shared>>,
     cancel: Arc<AtomicBool>,
+    pending_delta_secs: Arc<AtomicI64>,
     thread: Option<JoinHandle<()>>,
     repaint: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 }
@@ -63,11 +67,13 @@ impl Session {
                 saved: None,
             })),
             cancel: Arc::new(AtomicBool::new(false)),
+            pending_delta_secs: Arc::new(AtomicI64::new(0)),
             thread: None,
             repaint: None,
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_repaint(&mut self, repaint: impl Fn() + Send + Sync + 'static) {
         self.repaint = Some(Arc::new(repaint));
     }
@@ -118,6 +124,7 @@ impl Session {
             let _ = thread.join();
         }
         self.cancel.store(false, Ordering::SeqCst);
+        self.pending_delta_secs.store(0, Ordering::SeqCst);
         let total = Duration::from_secs(config.duration_minutes.clamp(1, 480) * 60);
         {
             let mut shared = lock(&self.shared);
@@ -133,11 +140,31 @@ impl Session {
         let saved = lock(&self.shared).saved;
         let shared = Arc::clone(&self.shared);
         let cancel = Arc::clone(&self.cancel);
+        let pending_delta_secs = Arc::clone(&self.pending_delta_secs);
         let repaint = self.repaint.clone();
         self.thread = std::thread::Builder::new()
             .name("nemuru".into())
-            .spawn(move || worker(config, saved, cancel, shared, repaint))
+            .spawn(move || worker(config, saved, cancel, pending_delta_secs, shared, repaint))
             .ok();
+    }
+
+    /// Ajoute ou retire du temps pendant un compte actif (en secondes).
+    pub fn adjust_seconds(&self, delta_secs: i64) {
+        if delta_secs == 0 || !self.is_active() || self.cancel_requested() {
+            return;
+        }
+        self.pending_delta_secs.fetch_add(delta_secs, Ordering::SeqCst);
+        let mut shared = lock(&self.shared);
+        if shared.view.phase == Phase::Running {
+            let elapsed = shared.view.total.saturating_sub(shared.view.remaining);
+            let next_total = apply_duration_delta(shared.view.total, elapsed, delta_secs);
+            shared.view.total = next_total;
+            shared.view.remaining = next_total.saturating_sub(elapsed);
+        }
+        drop(shared);
+        if let Some(r) = &self.repaint {
+            r();
+        }
     }
 
     pub fn cancel(&self) {
@@ -196,6 +223,7 @@ fn worker(
     config: AppConfig,
     restore_first: Option<SavedAudio>,
     cancel: Arc<AtomicBool>,
+    pending_delta_secs: Arc<AtomicI64>,
     shared: Arc<Mutex<Shared>>,
     repaint: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 ) {
@@ -207,7 +235,6 @@ fn worker(
 
     let saved = audio.as_ref().and_then(|audio| audio.capture().ok());
     let total = Duration::from_secs(config.duration_minutes.clamp(1, 480) * 60);
-    let late = fade::late_fraction(total.as_secs_f32(), config.late_fade_minutes);
 
     if audio.is_none() {
         set_notice(
@@ -223,8 +250,8 @@ fn worker(
         audio.as_ref(),
         saved,
         total,
-        late,
         &cancel,
+        &pending_delta_secs,
         &shared,
         repaint.as_ref(),
     );
@@ -350,13 +377,14 @@ fn countdown(
     config: &AppConfig,
     audio: Option<&AudioController>,
     saved: Option<SavedAudio>,
-    total: Duration,
-    late: f32,
+    mut total: Duration,
     cancel: &AtomicBool,
+    pending_delta_secs: &AtomicI64,
     shared: &Arc<Mutex<Shared>>,
     repaint: Option<&Arc<dyn Fn() + Send + Sync + 'static>>,
 ) -> (Outcome, Option<String>) {
     let started = Instant::now();
+    let mut late = fade::late_fraction(total.as_secs_f32(), config.late_fade_minutes);
     let mut anchor = saved.map(|s| s.volume).unwrap_or(1.0);
     let mut last_written = anchor;
     let mut applied = 1.0;
@@ -366,6 +394,11 @@ fn countdown(
             return (Outcome::Cancelled, join_tv(tv));
         }
         let elapsed = started.elapsed();
+        let delta = pending_delta_secs.swap(0, Ordering::SeqCst);
+        if delta != 0 {
+            total = apply_duration_delta(total, elapsed, delta);
+            late = fade::late_fraction(total.as_secs_f32(), config.late_fade_minutes);
+        }
         let remaining = total.saturating_sub(elapsed);
         if config.google_tv_enabled && tv.is_none() && remaining <= crate::google_tv::LEAD {
             set_notice(shared, "Extinction de la télé.", repaint);
@@ -482,5 +515,37 @@ fn finish_idle(
     drop(shared);
     if let Some(r) = repaint {
         r();
+    }
+}
+
+fn apply_duration_delta(total: Duration, elapsed: Duration, delta_secs: i64) -> Duration {
+    let current = total.as_secs() as i64;
+    let min_total = (elapsed.as_secs() + MIN_REMAINING_AFTER_ADJUST_SECS)
+        .min(MAX_TOTAL_SECS) as i64;
+    let next = (current + delta_secs).clamp(min_total, MAX_TOTAL_SECS as i64);
+    Duration::from_secs(next as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_duration_delta;
+    use std::time::Duration;
+
+    #[test]
+    fn extends_total_and_caps_at_max() {
+        let extended = apply_duration_delta(Duration::from_secs(45 * 60), Duration::from_secs(10 * 60), 15 * 60);
+        assert_eq!(extended, Duration::from_secs(60 * 60));
+
+        let capped = apply_duration_delta(Duration::from_secs(475 * 60), Duration::from_secs(60), 15 * 60);
+        assert_eq!(capped, Duration::from_secs(480 * 60));
+    }
+
+    #[test]
+    fn shortens_total_without_going_below_one_minute_remaining() {
+        let shortened = apply_duration_delta(Duration::from_secs(30 * 60), Duration::from_secs(10 * 60), -5 * 60);
+        assert_eq!(shortened, Duration::from_secs(25 * 60));
+
+        let floored = apply_duration_delta(Duration::from_secs(12 * 60), Duration::from_secs(10 * 60), -5 * 60);
+        assert_eq!(floored, Duration::from_secs(11 * 60));
     }
 }

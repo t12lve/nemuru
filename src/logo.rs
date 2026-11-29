@@ -2,7 +2,9 @@
 //! Pendant le compte, il sert de barre de progression : la lumière dorée gagne
 //! les lettres de gauche à droite, le reste attend dans l'ombre.
 
-use eframe::egui;
+use gpui::RenderImage;
+use image::{Frame, RgbaImage};
+use std::sync::Arc;
 
 const LOGO_PNG: &[u8] = include_bytes!("../logonemuru.png");
 
@@ -13,9 +15,12 @@ const PEACH: [f32; 3] = [255.0, 182.0, 138.0];
 const PALE: [f32; 3] = [255.0, 236.0, 192.0];
 const NIGHT: [f32; 3] = [70.0, 62.0, 58.0];
 
-/// Le dessin du logo en niveaux de gris : la couleur est posée à la peinture.
+/// Masque du logo pré-redimensionné : la lumière est appliquée à chaque image.
 pub struct Logo {
-    texture: egui::TextureHandle,
+    width: u32,
+    height: u32,
+    /// `(luminance_normalisée, alpha)` pour chaque pixel.
+    mask: Vec<(f32, u8)>,
     /// Hauteur des lettres, de 0 (haut de l'image) à 1 (bas), sans les étoiles.
     band: (f32, f32),
     /// Largeur des lettres, de 0 (gauche) à 1 (droite), sans l'ombre portée.
@@ -23,7 +28,7 @@ pub struct Logo {
 }
 
 impl Logo {
-    pub fn load(ctx: &egui::Context) -> Option<Self> {
+    pub fn load() -> Option<Self> {
         let rgba = image::load_from_memory(LOGO_PNG)
             .map_err(|err| log::warn!("logo illisible : {err}"))
             .ok()?
@@ -41,34 +46,50 @@ impl Logo {
         if right <= left || bottom <= top {
             return None;
         }
-        let cropped = image::imageops::crop_imm(&rgba, left, top, right - left, bottom - top).to_image();
-        let (w, h) = cropped.dimensions();
+        let cropped =
+            image::imageops::crop_imm(&rgba, left, top, right - left, bottom - top).to_image();
+        let (cw, ch) = cropped.dimensions();
+        // Réduction à 360 px de large max : net sur écran HiDPI et ultra rapide à teinter.
+        let target_w = cw.min(360);
+        let target_h = ((ch as f32) * (target_w as f32 / cw.max(1) as f32))
+            .round()
+            .max(1.0) as u32;
+        let scaled = if target_w < cw {
+            image::imageops::resize(
+                &cropped,
+                target_w,
+                target_h,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            cropped
+        };
+        let (w, h) = scaled.dimensions();
 
-        // Masque : la luminance du dessin, ramenée à 1 sur la partie la plus claire.
-        // L'ombre portée, presque noire, reste noire sous n'importe quelle couleur.
-        let luma = |p: &image::Rgba<u8>| (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0;
-        let brightest = cropped
+        let luma = |p: &image::Rgba<u8>| {
+            (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0
+        };
+        let brightest = scaled
             .pixels()
             .filter(|p| p[3] > 200)
             .map(luma)
             .fold(0.0_f32, f32::max)
             .max(0.01);
-        let mut mask = Vec::with_capacity((w * h * 4) as usize);
+
+        let mut mask = Vec::with_capacity((w * h) as usize);
         let mut glyph = vec![false; (w * h) as usize];
         let mut glyph_rows = Vec::new();
         for y in 0..h {
             let mut lit = 0;
             for x in 0..w {
-                let pixel = cropped.get_pixel(x, y);
+                let pixel = scaled.get_pixel(x, y);
                 let level = (luma(pixel) / brightest).clamp(0.0, 1.0);
                 if pixel[3] > 200 && level > 0.5 {
                     lit += 1;
                     glyph[(y * w + x) as usize] = true;
                 }
-                let gray = (level * 255.0).round() as u8;
-                mask.extend_from_slice(&[gray, gray, gray, pixel[3]]);
+                mask.push((level, pixel[3]));
             }
-            // Les étoiles couvrent au plus 4 % d'une ligne, les jambages du N déjà 10 %.
             if lit as f32 > w as f32 * 0.06 {
                 glyph_rows.push(y);
             }
@@ -77,64 +98,60 @@ impl Logo {
             (Some(&first), Some(&last)) => (first, last),
             _ => (0, h - 1),
         };
-        // Colonnes où passent les lettres, pour que la barre parte du N et finisse au dernier u.
         let glyph_cols: Vec<u32> = (0..w)
             .filter(|&x| (first_row..=last_row).any(|y| glyph[(y * w + x) as usize]))
             .collect();
         let span = match (glyph_cols.first(), glyph_cols.last()) {
-            (Some(&first), Some(&last)) => (first as f32 / w as f32, (last + 1) as f32 / w as f32),
+            (Some(&first), Some(&last)) => {
+                (first as f32 / w as f32, (last + 1) as f32 / w as f32)
+            }
             _ => (0.0, 1.0),
         };
         let band = (first_row as f32 / h as f32, (last_row + 1) as f32 / h as f32);
-        let pixels = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &mask);
-        // Mipmaps : le logo est réduit plusieurs fois, sans eux les bords scintillent.
-        let options = egui::TextureOptions {
-            magnification: egui::TextureFilter::Linear,
-            minification: egui::TextureFilter::Linear,
-            wrap_mode: egui::TextureWrapMode::ClampToEdge,
-            mipmap_mode: Some(egui::TextureFilter::Linear),
-        };
+
         Some(Self {
-            texture: ctx.load_texture("logo", pixels, options),
+            width: w,
+            height: h,
+            mask,
             band,
             span,
         })
     }
 
     pub fn aspect(&self) -> f32 {
-        let size = self.texture.size_vec2();
-        size.y / size.x.max(1.0)
+        self.height as f32 / self.width.max(1) as f32
     }
 
-    /// `progress` : part du compte écoulée, de 0 (tout dans l'ombre) à 1 (tout éclairé).
-    pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, time: f32, progress: f32, hover: f32) {
-        // Colonnes fines : la limite de lumière avance sans à-coups.
-        const COLS: usize = 120;
-        const ROWS: usize = 24;
+    /// Produit une texture BGRA prête pour le GPU (`gpui::RenderImage`).
+    pub fn render_image(&self, time: f32, progress: f32, hover: f32) -> Arc<RenderImage> {
+        let w = self.width;
+        let h = self.height;
         let line = fill_line(progress, self.span);
-        let mut mesh = egui::Mesh::with_texture(self.texture.id());
-        for row in 0..=ROWS {
-            let v = row as f32 / ROWS as f32;
-            for col in 0..=COLS {
-                let u = col as f32 / COLS as f32;
-                let pos = rect.min + egui::vec2(u * rect.width(), v * rect.height());
-                let color = color_at(u, v, time, line, progress, self.band, hover);
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos,
-                    uv: egui::pos2(u, v),
-                    color,
-                });
+        let mut bytes = vec![0u8; (w * h * 4) as usize];
+        let inv_w = 1.0 / (w.saturating_sub(1).max(1) as f32);
+        let inv_h = 1.0 / (h.saturating_sub(1).max(1) as f32);
+
+        for y in 0..h {
+            let v = y as f32 * inv_h;
+            let row_off = (y * w) as usize;
+            for x in 0..w {
+                let (level, alpha) = self.mask[row_off + x as usize];
+                if alpha == 0 {
+                    continue;
+                }
+                let u = x as f32 * inv_w;
+                let c = color_at(u, v, time, line, progress, self.band, hover);
+                let idx = (row_off + x as usize) * 4;
+                // Format BGRA attendu par GPUI (RenderImage).
+                bytes[idx] = (c[2] as f32 * level).round().clamp(0.0, 255.0) as u8;
+                bytes[idx + 1] = (c[1] as f32 * level).round().clamp(0.0, 255.0) as u8;
+                bytes[idx + 2] = (c[0] as f32 * level).round().clamp(0.0, 255.0) as u8;
+                bytes[idx + 3] = alpha;
             }
         }
-        for row in 0..ROWS {
-            for col in 0..COLS {
-                let i = (row * (COLS + 1) + col) as u32;
-                let below = i + COLS as u32 + 1;
-                mesh.add_triangle(i, i + 1, below);
-                mesh.add_triangle(i + 1, below + 1, below);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
+
+        let img = RgbaImage::from_raw(w, h, bytes).expect("buffer dimensions match");
+        Arc::new(RenderImage::new(vec![Frame::new(img)]))
     }
 }
 
@@ -147,11 +164,19 @@ fn fill_line(progress: f32, span: (f32, f32)) -> f32 {
     start + progress * (end - start)
 }
 
-fn color_at(u: f32, v: f32, time: f32, line: f32, progress: f32, band: (f32, f32), hover: f32) -> egui::Color32 {
+fn color_at(
+    u: f32,
+    v: f32,
+    time: f32,
+    line: f32,
+    progress: f32,
+    band: (f32, f32),
+    hover: f32,
+) -> [u8; 3] {
     // Au-dessus des lettres : les étoiles, qui scintillent doucement.
     if v < band.0 - 0.05 {
         let twinkle = 0.78 + 0.22 * (time * 1.9 + u * 23.0).sin();
-        return rgb(scale(mix(PALE, GOLD, 0.25), twinkle + hover * 0.1));
+        return rgb_u8(scale(mix(PALE, GOLD, 0.25), twinkle + hover * 0.1));
     }
     let lit = 1.0 - smoothstep(line - FEATHER, line + FEATHER, u);
     let day = mix(golden_hour(u, v, time, band), PALE, hover * 0.18);
@@ -161,7 +186,7 @@ fn color_at(u: f32, v: f32, time: f32, line: f32, progress: f32, band: (f32, f32
         let rim = (-((u - line) / 0.014).powi(2)).exp();
         color = mix(color, PALE, rim * 0.6);
     }
-    rgb(color)
+    rgb_u8(color)
 }
 
 /// Dégradé chaud qui glisse lentement de gauche à droite, avec un reflet qui passe.
@@ -186,16 +211,20 @@ fn golden_hour(u: f32, v: f32, time: f32, band: (f32, f32)) -> [f32; 3] {
 
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 fn scale(c: [f32; 3], k: f32) -> [f32; 3] {
     [c[0] * k, c[1] * k, c[2] * k]
 }
 
-fn rgb(c: [f32; 3]) -> egui::Color32 {
+fn rgb_u8(c: [f32; 3]) -> [u8; 3] {
     let channel = |x: f32| x.round().clamp(0.0, 255.0) as u8;
-    egui::Color32::from_rgb(channel(c[0]), channel(c[1]), channel(c[2]))
+    [channel(c[0]), channel(c[1]), channel(c[2])]
 }
 
 fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
@@ -206,22 +235,27 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{color_at, fill_line};
-    use eframe::egui;
 
     const BAND: (f32, f32) = (0.35, 0.92);
     const SPAN: (f32, f32) = (0.02, 0.96);
 
-    fn letter_at(u: f32, progress: f32) -> egui::Color32 {
+    fn letter_at(u: f32, progress: f32) -> [u8; 3] {
         color_at(u, 0.64, 3.0, fill_line(progress, SPAN), progress, BAND, 0.0)
     }
 
     #[test]
     fn empty_at_start_and_full_at_the_end() {
-        assert!(fill_line(0.0, SPAN) < SPAN.0, "début : la limite est avant le N");
-        assert!(fill_line(1.0, SPAN) > SPAN.1, "fin : la limite est après le dernier u");
+        assert!(
+            fill_line(0.0, SPAN) < SPAN.0,
+            "début : la limite est avant le N"
+        );
+        assert!(
+            fill_line(1.0, SPAN) > SPAN.1,
+            "fin : la limite est après le dernier u"
+        );
         for u in [SPAN.0, 0.5, SPAN.1 - 0.01] {
-            assert!(letter_at(u, 0.0).r() < 90, "u={u}");
-            assert!(letter_at(u, 1.0).r() > 200, "u={u}");
+            assert!(letter_at(u, 0.0)[0] < 90, "u={u}");
+            assert!(letter_at(u, 1.0)[0] > 200, "u={u}");
         }
     }
 
@@ -230,7 +264,7 @@ mod tests {
         let line = fill_line(0.5, SPAN);
         let left = letter_at(line - 0.1, 0.5);
         let right = letter_at(line + 0.1, 0.5);
-        assert!(left.r() > 200 && right.r() < 90, "{left:?} / {right:?}");
+        assert!(left[0] > 200 && right[0] < 90, "{left:?} / {right:?}");
     }
 
     #[test]
@@ -239,7 +273,7 @@ mod tests {
             let time = step as f32 * 0.7;
             for u in [0.0, 0.2, 0.45, 0.7, 1.0] {
                 let c = color_at(u, 0.7, time, fill_line(1.0, SPAN), 1.0, BAND, 0.0);
-                assert!(c.r() >= c.g() && c.g() >= c.b(), "t={time} u={u} {c:?}");
+                assert!(c[0] >= c[1] && c[1] >= c[2], "t={time} u={u} {c:?}");
             }
         }
     }

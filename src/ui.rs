@@ -4,67 +4,60 @@
  * audience: someone about to sleep · use: start the fade · tone: soft, quiet
  */
 
-//! Fenêtre. Le temps restant est le seul élément grand.
-//! Le laiton n'apparaît que sur l'action principale.
+//! Fenêtre GPUI (rendu Direct3D 11 / DirectWrite).
+//! Le temps restant est le seul élément grand.
+//! Le laiton n'apparaît que sur l'action principale et le focus.
 
 use crate::atv::{self, PairEvent, PairSession, PowerNotice};
 use crate::config::AppConfig;
-use crate::fade::FadeCurve;
+use crate::fade::{self, FadeCurve};
 use crate::google_tv::{self, CastDevice};
+use crate::logo::Logo;
 use crate::mark;
 use crate::pair_keys;
 use crate::pair_page::PairPage;
 use crate::power::SleepAction;
 use crate::session::{Phase, Session};
 use crate::update;
+use crate::waves;
 use chrono::{Local, Timelike};
-use eframe::egui;
+use gpui::{
+    bounds, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, quad,
+    rgb, rgba, size, transparent_black, AnyElement, App, Application, BorderStyle, Bounds,
+    ClipboardItem, Context, Corners, CursorStyle, Edges, FocusHandle, Hsla, KeyDownEvent,
+    MouseButton, PathBuilder, Render, RenderImage, Rgba, ScrollDelta, ScrollWheelEvent,
+    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-const PAPER: egui::Color32 = egui::Color32::from_rgb(22, 20, 18);
-const SURFACE: egui::Color32 = egui::Color32::from_rgb(54, 48, 42);
-const SURFACE_HOVER: egui::Color32 = egui::Color32::from_rgb(72, 64, 56);
-const WELL: egui::Color32 = egui::Color32::from_rgb(12, 11, 10);
-const INK: egui::Color32 = egui::Color32::from_rgb(236, 230, 220);
-const INK_DIM: egui::Color32 = egui::Color32::from_rgb(176, 166, 152);
-const BRASS: egui::Color32 = egui::Color32::from_rgb(196, 154, 92);
-const BRASS_HOVER: egui::Color32 = egui::Color32::from_rgb(210, 172, 112);
-const BRASS_PRESS: egui::Color32 = egui::Color32::from_rgb(168, 128, 70);
-const ON_BRASS: egui::Color32 = egui::Color32::from_rgb(22, 20, 18);
+const PAPER_HEX: u32 = 0x161412;
+const SURFACE_HEX: u32 = 0x36302A;
+const SURFACE_HOVER_HEX: u32 = 0x484038;
+const WELL_HEX: u32 = 0x0C0B0A;
+const INK_HEX: u32 = 0xECE6DC;
+const INK_DIM_HEX: u32 = 0xB0A698;
+const BRASS_HEX: u32 = 0xC49A5C;
+const BRASS_HOVER_HEX: u32 = 0xD2AC70;
+const ON_BRASS_HEX: u32 = 0x161412;
+const ERROR_ACCENT_HEX: u32 = 0xD47660;
+
+#[cfg(test)]
+const DUSK: [u8; 3] = [196, 142, 102];
+#[cfg(test)]
+const SUN: [u8; 3] = [214, 168, 110];
+#[cfg(test)]
+const GLOW: [u8; 3] = [208, 150, 128];
 
 const PRESETS: [u64; 5] = [15, 30, 45, 60, 90];
 
-pub fn run() -> eframe::Result {
-    let rgba = mark::rgba(32);
-    let icon = egui::IconData {
-        rgba,
-        width: 32,
-        height: 32,
-    };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Nemuru")
-            .with_inner_size([440.0, 680.0])
-            .with_min_inner_size([380.0, 520.0])
-            .with_icon(icon),
-        persistence_path: None,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Nemuru",
-        options,
-        Box::new(|cc| Ok(Box::new(SleepApp::new(cc)))),
-    )
-}
-
-struct Tray {
-    icon: tray_icon::TrayIcon,
-    cancel: tray_icon::menu::MenuItem,
-    open_id: tray_icon::menu::MenuId,
-    cancel_id: tray_icon::menu::MenuId,
-    quit_id: tray_icon::menu::MenuId,
-    tip: String,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveField {
+    Minutes,
+    Late,
+    Ip,
 }
 
 #[derive(Clone, Copy)]
@@ -79,9 +72,65 @@ struct TvReply {
     notice: Option<Result<PowerNotice, String>>,
 }
 
+struct Tray {
+    icon: tray_icon::TrayIcon,
+    extend: tray_icon::menu::MenuItem,
+    cancel: tray_icon::menu::MenuItem,
+    open_id: tray_icon::menu::MenuId,
+    extend_id: tray_icon::menu::MenuId,
+    cancel_id: tray_icon::menu::MenuId,
+    quit_id: tray_icon::menu::MenuId,
+    tip: String,
+}
+
+pub fn run() -> anyhow::Result<()> {
+    Application::new().run(|cx: &mut App| {
+        let win_bounds = Bounds::centered(None, size(px(440.0), px(680.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+            window_min_size: Some(size(px(380.0), px(520.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from("Nemuru")),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+
+        let opened = cx.open_window(options, |window, cx| {
+            let hwnd = extract_hwnd(window);
+            let view = cx.new(|cx| SleepApp::new(window, cx, hwnd));
+
+            let view_for_close = view.clone();
+            window.on_window_should_close(cx, move |_window, cx| {
+                view_for_close.update(cx, |app, cx| app.handle_close_request(cx))
+            });
+
+            view
+        });
+
+        if let Err(err) = opened {
+            log::error!("fenêtre GPUI : {err}");
+            cx.quit();
+        }
+    });
+    Ok(())
+}
+
 struct SleepApp {
+    focus_handle: FocusHandle,
+    hwnd: Option<isize>,
+    started_at: Instant,
+    last_tick: Instant,
+    displayed_minutes: f32,
+    logo_progress: f32,
+    logo_hovered: bool,
+    logo_frame: Option<Arc<RenderImage>>,
+    logo_prev_frame: Option<Arc<RenderImage>>,
+    logo: Option<Logo>,
     session: Session,
-    display: egui::FontFamily,
     minutes: String,
     late: String,
     curve: FadeCurve,
@@ -94,6 +143,7 @@ struct SleepApp {
     tv_job: Option<TvJob>,
     tv_rx: Option<Receiver<TvReply>>,
     startup: bool,
+    status: String,
     error: String,
     devices: Vec<CastDevice>,
     searching: bool,
@@ -101,6 +151,8 @@ struct SleepApp {
     discover_open: bool,
     discover_note: String,
     about_open: bool,
+    menu_open: bool,
+    active_field: Option<ActiveField>,
     tray: Option<Tray>,
     window_shown: bool,
     tucked: bool,
@@ -112,26 +164,65 @@ struct SleepApp {
     pair_page: Option<PairPage>,
     pair_code: String,
     pair_listening: bool,
+    pair_url_copied: bool,
     held_code: Option<String>,
-    logo: Option<crate::logo::Logo>,
 }
 
 impl SleepApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let display = install_fonts(&cc.egui_ctx);
-        apply_look(&cc.egui_ctx);
+    fn new(window: &mut Window, cx: &mut Context<Self>, hwnd: Option<isize>) -> Self {
         let mut config = AppConfig::load_or_default().unwrap_or_default();
         config.run_at_startup = crate::startup::is_enabled();
-        let ctx = cc.egui_ctx.clone();
-        let mut session = Session::new();
-        let ctx_session = ctx.clone();
-        session.set_repaint(move || {
-            ctx_session.request_repaint();
-        });
-        let tray = Tray::install(&ctx).map_err(|err| log::warn!("barre des tâches : {err}")).ok();
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
+        let tray = Tray::install()
+            .map_err(|err| log::warn!("barre des tâches : {err}"))
+            .ok();
+
+        let now = Instant::now();
+        let initial_minutes = config.duration_minutes as f32;
+
+        // Boucle d'animation et de sondage (30 i/s visible, 5 i/s rangé en barre des tâches).
+        cx.spawn(async move |this, cx| loop {
+            let sleep_ms = this
+                .read_with(cx, |app, _| {
+                    if app.window_shown || app.pairing.is_some() || app.pair_page.is_some() {
+                        33
+                    } else if app.session.is_active() {
+                        200
+                    } else {
+                        500
+                    }
+                })
+                .unwrap_or(500);
+
+            cx.background_executor()
+                .timer(Duration::from_millis(sleep_ms))
+                .await;
+
+            let keep_going = this.update(cx, |app, cx| {
+                app.tick(cx);
+                cx.notify();
+            });
+            if keep_going.is_err() {
+                break;
+            }
+        })
+        .detach();
+
         Self {
-            session,
-            display,
+            focus_handle,
+            hwnd,
+            started_at: now,
+            last_tick: now,
+            displayed_minutes: initial_minutes,
+            logo_progress: preview_progress().unwrap_or(1.0),
+            logo_hovered: false,
+            logo_frame: None,
+            logo_prev_frame: None,
+            logo: Logo::load(),
+            session: Session::new(),
             minutes: config.duration_minutes.to_string(),
             late: config.late_fade_minutes.to_string(),
             curve: config.fade_curve,
@@ -144,6 +235,7 @@ impl SleepApp {
             tv_job: None,
             tv_rx: None,
             startup: config.run_at_startup,
+            status: String::new(),
             error: String::new(),
             devices: Vec::new(),
             searching: false,
@@ -151,6 +243,8 @@ impl SleepApp {
             discover_open: false,
             discover_note: String::new(),
             about_open: false,
+            menu_open: false,
+            active_field: None,
             tray,
             window_shown: true,
             tucked: false,
@@ -166,14 +260,125 @@ impl SleepApp {
             pair_page: None,
             pair_code: String::new(),
             pair_listening: false,
+            pair_url_copied: false,
             held_code: None,
-            logo: crate::logo::Logo::load(&cc.egui_ctx),
         }
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
+        self.last_tick = now;
+
+        self.session.poll();
+        self.poll_discover();
+        self.poll_pairing();
+        self.poll_tv();
+        self.poll_update();
+        self.poll_tray(cx);
+        self.sync_tray();
+
+        // Transition douce de l'horloge quand la durée change.
+        if let Some(target_mins) = self.parsed_minutes() {
+            let alpha = 1.0 - (-dt * 12.0).exp();
+            self.displayed_minutes += (target_mins as f32 - self.displayed_minutes) * alpha;
+            if (target_mins as f32 - self.displayed_minutes).abs() < 0.05 {
+                self.displayed_minutes = target_mins as f32;
+            }
+        }
+
+        // Transition douce du remplissage du logo.
+        let view = self.session.view();
+        let target_progress = match view.phase {
+            Phase::Running | Phase::Finishing if !view.total.is_zero() => {
+                (1.0 - view.remaining.as_secs_f32() / view.total.as_secs_f32()).clamp(0.0, 1.0)
+            }
+            _ => preview_progress().unwrap_or(1.0),
+        };
+        let p_alpha = 1.0 - (-dt * 6.0).exp();
+        self.logo_progress += (target_progress - self.logo_progress) * p_alpha;
+
+        // Met à jour la texture GPU du logo si la fenêtre est visible.
+        if self.window_shown {
+            if let Some(logo) = &self.logo {
+                let elapsed = self.started_at.elapsed().as_secs_f32();
+                let hover = if self.logo_hovered { 1.0 } else { 0.0 };
+                let next_frame = logo.render_image(elapsed, self.logo_progress, hover);
+                self.logo_prev_frame = self.logo_frame.replace(next_frame);
+            }
+        }
+
+        // Rangement automatique dans la zone de notification au lancement du compte.
+        let active = self.session.is_active();
+        if active && !self.tucked && self.tray.is_some() && self.window_shown {
+            self.tucked = true;
+            self.hide_window();
+        } else if !active && self.tucked {
+            self.tucked = false;
+            if !self.window_shown {
+                self.show_window();
+            }
+        }
+    }
+
+    fn hide_window(&mut self) {
+        self.window_shown = false;
+        if let Some(hwnd) = self.hwnd {
+            win32_show_window(hwnd, false);
+        }
+    }
+
+    fn show_window(&mut self) {
+        self.window_shown = true;
+        if let Some(hwnd) = self.hwnd {
+            win32_show_window(hwnd, true);
+        }
+    }
+
+    fn handle_close_request(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.session.is_active() && self.tray.is_some() {
+            self.hide_window();
+            return false;
+        }
+        if !self.session.is_active() {
+            self.persist();
+        }
+        self.session.shutdown();
+        cx.quit();
+        true
+    }
+
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        self.persist();
+        self.session.shutdown();
+        cx.quit();
     }
 
     fn parsed_minutes(&self) -> Option<u64> {
         let minutes: u64 = self.minutes.trim().parse().ok()?;
         (1..=480).contains(&minutes).then_some(minutes)
+    }
+
+    fn parsed_late(&self) -> Option<u64> {
+        let late: u64 = self.late.trim().parse().ok()?;
+        (1..=480).contains(&late).then_some(late)
+    }
+
+    fn nudge_minutes(&mut self, delta: i64) {
+        let base = self.parsed_minutes().unwrap_or(45) as i64;
+        let next = (base + delta).clamp(1, 480) as u64;
+        self.minutes = next.to_string();
+        self.error.clear();
+        self.persist();
+    }
+
+    fn nudge_late(&mut self, delta: i64) {
+        let max_late = self.parsed_minutes().unwrap_or(45);
+        let base = self.parsed_late().unwrap_or(10) as i64;
+        let next = (base + delta).clamp(1, max_late as i64) as u64;
+        self.late = next.to_string();
+        self.error.clear();
+        self.persist();
     }
 
     fn config_from_form(&self) -> AppConfig {
@@ -210,12 +415,14 @@ impl SleepApp {
         self.searching = true;
         self.devices.clear();
         self.error.clear();
+        self.discover_note.clear();
         let (tx, rx) = mpsc::channel();
         self.discover_rx = Some(rx);
         std::thread::Builder::new()
             .name("recherche-tv".into())
             .spawn(move || {
-                let result = google_tv::discover(Duration::from_secs(3)).map_err(|err| err.to_string());
+                let result =
+                    google_tv::discover(Duration::from_secs(3)).map_err(|err| err.to_string());
                 let _ = tx.send(result);
             })
             .ok();
@@ -261,16 +468,24 @@ impl SleepApp {
         self.tv_job = Some(job);
         self.tv_rx = Some(rx);
         self.error.clear();
+        self.status.clear();
         std::thread::Builder::new()
             .name("télé".into())
             .spawn(move || {
                 let learned = atv::hardware_address(&ip).unwrap_or(mac.clone());
                 let notice = match job {
                     TvJob::Learn => None,
-                    TvJob::Off => Some(atv::power_off(&ip).map(|()| PowerNotice::Sleeping).map_err(|err| err.to_string())),
+                    TvJob::Off => Some(
+                        atv::power_off(&ip)
+                            .map(|()| PowerNotice::Sleeping)
+                            .map_err(|err| err.to_string()),
+                    ),
                     TvJob::On => Some(atv::power_on(&ip, &learned).map_err(|err| err.to_string())),
                 };
-                let _ = tx.send(TvReply { mac: learned, notice });
+                let _ = tx.send(TvReply {
+                    mac: learned,
+                    notice,
+                });
             })
             .ok();
     }
@@ -297,13 +512,28 @@ impl SleepApp {
                     self.persist();
                 }
                 if let Some(notice) = reply.notice {
-                    self.error = match notice {
-                        Ok(PowerNotice::Waking) => "La télé s'allume.".into(),
-                        Ok(PowerNotice::AlreadyOn) => "La télé est déjà allumée.".into(),
-                        Ok(PowerNotice::WakePacket) => "Signal de réveil envoyé.".into(),
-                        Ok(PowerNotice::Sleeping) => "La télé s'éteint.".into(),
-                        Err(err) => err,
-                    };
+                    match notice {
+                        Ok(PowerNotice::Waking) => {
+                            self.error.clear();
+                            self.status = "La télé s'allume.".into();
+                        }
+                        Ok(PowerNotice::AlreadyOn) => {
+                            self.error.clear();
+                            self.status = "La télé est déjà allumée.".into();
+                        }
+                        Ok(PowerNotice::WakePacket) => {
+                            self.error.clear();
+                            self.status = "Signal de réveil envoyé.".into();
+                        }
+                        Ok(PowerNotice::Sleeping) => {
+                            self.error.clear();
+                            self.status = "La télé s'éteint.".into();
+                        }
+                        Err(err) => {
+                            self.status.clear();
+                            self.error = err;
+                        }
+                    }
                 }
             }
             Err(TryRecvError::Disconnected) => {
@@ -327,6 +557,7 @@ impl SleepApp {
         self.pair_page = None;
         self.held_code = None;
         self.pair_code.clear();
+        self.pair_url_copied = false;
     }
 
     fn take_phone_code(&mut self) {
@@ -370,7 +601,8 @@ impl SleepApp {
                     let sender = self.pairing.as_ref().map(|session| session.key_sender());
                     if let Some(sender) = sender {
                         if !pair_keys::arm(sender) {
-                            self.error = "La saisie du code sans voir la fenêtre est impossible.".into();
+                            self.error =
+                                "La saisie du code sans voir la fenêtre est impossible.".into();
                         }
                     }
                     self.pair_listening = true;
@@ -380,6 +612,7 @@ impl SleepApp {
                 self.end_pairing();
                 self.tv_paired = true;
                 self.error.clear();
+                self.status = "La télé est appairée.".into();
             }
             Some(PairEvent::Failed(err)) => {
                 self.end_pairing();
@@ -428,19 +661,23 @@ impl SleepApp {
         std::process::exit(0);
     }
 
-    fn poll_tray(&mut self, ctx: &egui::Context) {
+    fn poll_tray(&mut self, cx: &mut Context<Self>) {
         let Some(tray) = &self.tray else {
             return;
         };
         let open_id = tray.open_id.clone();
+        let extend_id = tray.extend_id.clone();
         let cancel_id = tray.cancel_id.clone();
         let quit_id = tray.quit_id.clone();
         let mut open = false;
+        let mut extend = false;
         let mut cancel = false;
         let mut quit = false;
         while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
             if event.id == open_id {
                 open = true;
+            } else if event.id == extend_id {
+                extend = true;
             } else if event.id == cancel_id {
                 cancel = true;
             } else if event.id == quit_id {
@@ -464,20 +701,19 @@ impl SleepApp {
             }
         }
         if open {
-            self.window_shown = true;
             if !self.session.is_active() {
                 self.tucked = false;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.show_window();
+        }
+        if extend {
+            self.session.adjust_seconds(10 * 60);
         }
         if cancel {
             self.session.cancel();
         }
         if quit {
-            self.session.shutdown();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.quit(cx);
         }
     }
 
@@ -494,8 +730,10 @@ impl SleepApp {
             let _ = tray.icon.set_tooltip(Some(&tip));
             tray.tip = tip;
         }
-        tray.cancel
-            .set_enabled(view.cancellable && !self.session.cancel_requested());
+        let can_control = view.cancellable && !self.session.cancel_requested();
+        tray.extend
+            .set_enabled(can_control && view.phase == Phase::Running);
+        tray.cancel.set_enabled(can_control);
     }
 
     fn try_start(&mut self) {
@@ -507,15 +745,21 @@ impl SleepApp {
         if self.tv_enabled {
             let ip = self.ip.trim();
             if ip.is_empty() {
-                self.error = "Indiquez l'adresse de la télé, ou laissez l'extinction décochée.".into();
+                self.error =
+                    "Indiquez l'adresse de la télé, ou laissez l'extinction décochée.".into();
                 return;
             }
-            if ip.parse::<std::net::Ipv4Addr>().is_err() && ip.parse::<std::net::Ipv6Addr>().is_err() {
+            if ip.parse::<std::net::Ipv4Addr>().is_err()
+                && ip.parse::<std::net::Ipv6Addr>().is_err()
+            {
                 self.error = "Cette adresse est invalide.".into();
                 return;
             }
         }
+        self.active_field = None;
+        self.menu_open = false;
         self.error.clear();
+        self.status.clear();
         let config = self.config_from_form();
         if let Err(err) = config.save() {
             self.error = format!("Réglage non enregistré ({err}).");
@@ -523,85 +767,826 @@ impl SleepApp {
         self.session.start(config);
     }
 
-    fn body(&mut self, ui: &mut egui::Ui) {
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        if key == "escape" {
+            if self.menu_open {
+                self.menu_open = false;
+            } else if self.about_open {
+                self.about_open = false;
+            } else if self.discover_open {
+                self.discover_open = false;
+            } else if self.pair_page.is_some() || self.pairing.is_some() {
+                self.end_pairing();
+            } else if self.active_field.is_some() {
+                self.active_field = None;
+                self.persist();
+            } else if self.session.is_active() {
+                self.session.cancel();
+            }
+            cx.notify();
+            return;
+        }
+
+        // Si un champ texte est actif, on gère la saisie (y compris AZERTY et copier-coller).
+        if let Some(field) = self.active_field {
+            match key {
+                "enter" => {
+                    self.active_field = None;
+                    self.persist();
+                    cx.notify();
+                    return;
+                }
+                "tab" => {
+                    self.persist();
+                    self.active_field = match field {
+                        ActiveField::Minutes => {
+                            if self.curve == FadeCurve::LateFade {
+                                Some(ActiveField::Late)
+                            } else if self.tv_enabled {
+                                Some(ActiveField::Ip)
+                            } else {
+                                None
+                            }
+                        }
+                        ActiveField::Late => {
+                            if self.tv_enabled {
+                                Some(ActiveField::Ip)
+                            } else {
+                                None
+                            }
+                        }
+                        ActiveField::Ip => None,
+                    };
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    match field {
+                        ActiveField::Minutes => {
+                            self.minutes.pop();
+                            self.error.clear();
+                        }
+                        ActiveField::Late => {
+                            self.late.pop();
+                        }
+                        ActiveField::Ip => {
+                            self.ip.pop();
+                            self.error.clear();
+                            self.mac.clear();
+                            self.learn_tried = false;
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    match field {
+                        ActiveField::Minutes => {
+                            let step = if mods.shift { 1 } else { 5 };
+                            self.nudge_minutes(step);
+                        }
+                        ActiveField::Late => {
+                            let step = if mods.shift { 5 } else { 1 };
+                            self.nudge_late(step);
+                        }
+                        ActiveField::Ip => {}
+                    }
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    match field {
+                        ActiveField::Minutes => {
+                            let step = if mods.shift { 1 } else { 5 };
+                            self.nudge_minutes(-step);
+                        }
+                        ActiveField::Late => {
+                            let step = if mods.shift { 5 } else { 1 };
+                            self.nudge_late(-step);
+                        }
+                        ActiveField::Ip => {}
+                    }
+                    cx.notify();
+                    return;
+                }
+                "v" if mods.control => {
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(text) = item.text() {
+                            match field {
+                                ActiveField::Minutes => {
+                                    self.minutes.push_str(&text);
+                                    keep_digits(&mut self.minutes);
+                                    self.error.clear();
+                                    self.persist();
+                                }
+                                ActiveField::Late => {
+                                    self.late.push_str(&text);
+                                    keep_digits(&mut self.late);
+                                    self.persist();
+                                }
+                                ActiveField::Ip => {
+                                    self.ip.push_str(text.trim());
+                                    self.error.clear();
+                                    self.mac.clear();
+                                    self.learn_tried = false;
+                                    self.persist();
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                _ => {
+                    if !mods.control && !mods.alt {
+                        let typed = event
+                            .keystroke
+                            .key_char
+                            .as_deref()
+                            .unwrap_or(if key.chars().count() == 1 { key } else { "" });
+                        if !typed.is_empty() {
+                            match field {
+                                ActiveField::Minutes => {
+                                    for ch in typed.chars() {
+                                        if let Some(d) = duration_digit(ch) {
+                                            if self.minutes.len() < 3 {
+                                                self.minutes.push(d);
+                                            }
+                                        }
+                                    }
+                                    keep_digits(&mut self.minutes);
+                                    self.error.clear();
+                                    if self.parsed_minutes().is_some() {
+                                        self.persist();
+                                    }
+                                }
+                                ActiveField::Late => {
+                                    for ch in typed.chars() {
+                                        if let Some(d) = duration_digit(ch) {
+                                            if self.late.len() < 3 {
+                                                self.late.push(d);
+                                            }
+                                        }
+                                    }
+                                    keep_digits(&mut self.late);
+                                    self.persist();
+                                }
+                                ActiveField::Ip => {
+                                    for ch in typed.chars() {
+                                        if ch.is_ascii_hexdigit() || ch == '.' || ch == ':' {
+                                            if self.ip.len() < 45 {
+                                                self.ip.push(ch);
+                                            }
+                                        }
+                                    }
+                                    self.error.clear();
+                                    self.mac.clear();
+                                    self.learn_tried = false;
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Hors champ texte : Entrée lance le compte quand aucune modale n'est ouverte.
+        let modal_open = self.menu_open
+            || self.about_open
+            || self.discover_open
+            || self.pair_page.is_some()
+            || self.pairing.is_some();
+        if !modal_open
+            && !self.session.is_active()
+            && self.session.view().phase == Phase::Idle
+            && key == "enter"
+        {
+            self.try_start();
+            cx.notify();
+        }
+    }
+
+    fn render_header(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let logo_frame = self.logo_frame.clone();
+        let prev_frame = self.logo_prev_frame.take();
+        let logo_aspect = self.logo.as_ref().map(|l| l.aspect()).unwrap_or(0.24);
+        let logo_w = 230.0_f32;
+        let logo_h = logo_w * logo_aspect;
+
+        let logo_el: AnyElement = if let Some(frame) = logo_frame {
+            div()
+                .id("logo-btn")
+                .cursor(CursorStyle::PointingHand)
+                .w(px(logo_w))
+                .h(px(logo_h))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.logo_hovered = *hovered;
+                    cx.notify();
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.menu_open = !this.menu_open;
+                    this.active_field = None;
+                    cx.notify();
+                }))
+                .child(
+                    canvas(
+                        move |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            if let Some(old) = &prev_frame {
+                                let _ = window.drop_image(old.clone());
+                            }
+                            let _ = window.paint_image(
+                                bounds,
+                                Corners::default(),
+                                frame.clone(),
+                                0,
+                                false,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("logo-fallback")
+                .cursor(CursorStyle::PointingHand)
+                .text_size(px(22.0))
+                .text_color(rgb(INK_HEX))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.menu_open = !this.menu_open;
+                    this.active_field = None;
+                    cx.notify();
+                }))
+                .child("Nemuru")
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .child(logo_el)
+            .child(
+                div()
+                    .id("menu-dots")
+                    .cursor(CursorStyle::PointingHand)
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_size(px(18.0))
+                    .text_color(if self.menu_open {
+                        rgb(INK_HEX)
+                    } else {
+                        rgb(INK_DIM_HEX)
+                    })
+                    .hover(|s| s.bg(rgb(SURFACE_HOVER_HEX)).text_color(rgb(INK_HEX)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = !this.menu_open;
+                        this.active_field = None;
+                        cx.notify();
+                    }))
+                    .child("···"),
+            )
+            .into_any_element()
+    }
+
+    fn render_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let view = self.session.view();
         let active = matches!(view.phase, Phase::Running | Phase::Finishing);
         let muted = view.phase == Phase::Muted;
 
-        ui.add_space(4.0);
-
-        let clock_text = if active || view.phase == Phase::Finishing {
+        let clock_text = if active {
             format_clock(view.remaining)
-        } else if let Some(minutes) = self.parsed_minutes() {
-            // L'horloge défile jusqu'à la nouvelle durée au lieu de sauter.
-            let shown = ui
-                .ctx()
-                .animate_value_with_time(egui::Id::new("clock-minutes"), minutes as f32, 0.28);
-            format!("{}:00", shown.round() as u64)
+        } else if self.parsed_minutes().is_some() {
+            format!("{}:00", self.displayed_minutes.round().max(1.0) as u64)
         } else {
             "--:--".into()
         };
-        clock(ui, &clock_text, self.display.clone());
-        ui.add_space(6.0);
 
         let minutes = self.parsed_minutes().unwrap_or(0);
-        if minutes > 0 {
+        let target_line = if minutes > 0 || active {
             let end = if active {
-                Local::now()
-                    + chrono::Duration::seconds(view.remaining.as_secs().max(1) as i64)
+                Local::now() + chrono::Duration::seconds(view.remaining.as_secs().max(1) as i64)
             } else {
                 Local::now() + chrono::Duration::minutes(minutes as i64)
             };
-            ui.label(
-                egui::RichText::new(format!(
+            if active && self.tv_enabled {
+                Some(format!(
+                    "{} à {} h {:02} · Google TV",
+                    self.action.when(),
+                    end.hour(),
+                    end.minute()
+                ))
+            } else {
+                Some(format!(
                     "{} à {} h {:02}",
                     self.action.when(),
                     end.hour(),
                     end.minute()
                 ))
-                .size(22.0)
-                .color(INK),
-            );
+            }
+        } else {
+            None
+        };
+
+        let mut col = div().flex().flex_col().w_full().gap(px(6.0));
+
+        // Horloge éditoriale (Georgia serif, molette pour ajuster la durée au repos).
+        let clock_div = div()
+            .id("bedside-clock")
+            .font_family("Georgia")
+            .text_size(px(68.0))
+            .line_height(px(74.0))
+            .text_color(rgb(INK_HEX))
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                if !this.session.is_active() && this.session.view().phase == Phase::Idle {
+                    let dy = match event.delta {
+                        ScrollDelta::Lines(pt) => pt.y,
+                        ScrollDelta::Pixels(pt) => f32::from(pt.y) / 20.0,
+                    };
+                    if dy.abs() > 0.1 {
+                        let step = if event.modifiers.shift { 1 } else { 5 };
+                        this.nudge_minutes(if dy > 0.0 { step } else { -step });
+                        cx.notify();
+                    }
+                }
+            }))
+            .child(clock_text);
+        col = col.child(clock_div);
+
+        if let Some(line) = target_line {
+            col = col.child(div().text_size(px(20.0)).text_color(rgb(INK_HEX)).child(line));
         }
-        ui.add_space(8.0);
 
         if active {
             if let Some(percent) = view.volume_percent {
-                ui.label(egui::RichText::new(format!("Volume {percent} %")).size(16.0).color(INK));
+                col = col.child(render_volume_bar(percent));
+            }
+            if !view.total.is_zero() {
+                let progress =
+                    (1.0 - view.remaining.as_secs_f32() / view.total.as_secs_f32()).clamp(0.0, 1.0);
+                let late_mins = self.parsed_late().unwrap_or(10);
+                let late_frac = fade::late_fraction(view.total.as_secs_f32(), late_mins);
+                col = col.child(
+                    div()
+                        .pt(px(4.0))
+                        .child(render_curve_preview(self.curve, late_frac, Some(progress))),
+                );
+            }
+            if view.phase == Phase::Running && !self.session.cancel_requested() {
+                let mut adjust_row = div().flex().flex_row().flex_wrap().gap(px(8.0)).pt(px(8.0));
+                if view.remaining.as_secs() > 6 * 60 {
+                    adjust_row = adjust_row.child(chip_el("adj-m5", "−5 min", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.session.adjust_seconds(-5 * 60);
+                            cx.notify();
+                        }),
+                    ));
+                }
+                adjust_row = adjust_row
+                    .child(chip_el("adj-p5", "+5 min", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.session.adjust_seconds(5 * 60);
+                            cx.notify();
+                        },
+                    )))
+                    .child(chip_el("adj-p15", "+15 min", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.session.adjust_seconds(15 * 60);
+                            cx.notify();
+                        },
+                    )));
+                col = col.child(adjust_row);
             }
         } else if !muted {
-            ui.label(
-                egui::RichText::new("Le son baisse jusqu'à cette heure.")
-                    .size(16.0)
-                    .color(INK),
+            let subtitle = if self.curve == FadeCurve::LateFade && minutes > 0 {
+                let late = self.parsed_late().unwrap_or(10).clamp(1, minutes);
+                if late < minutes {
+                    let fade_at = Local::now() + chrono::Duration::minutes((minutes - late) as i64);
+                    format!(
+                        "Volume stable, puis baisse à {} h {:02}.",
+                        fade_at.hour(),
+                        fade_at.minute()
+                    )
+                } else {
+                    "Le son baisse dès le départ.".into()
+                }
+            } else {
+                "Le son baisse jusqu'à cette heure.".into()
+            };
+            col = col.child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_DIM_HEX))
+                    .child(subtitle),
             );
         }
 
         if !view.notice.is_empty() {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(&view.notice).size(16.0).color(INK));
+            col = col.child(render_banner(
+                "notice-banner",
+                &view.notice,
+                false,
+                None::<fn(&gpui::ClickEvent, &mut Window, &mut App)>,
+            ));
+        }
+        if !self.status.is_empty() && !active {
+            let text = self.status.clone();
+            col = col.child(render_banner(
+                "status-banner",
+                &text,
+                false,
+                Some(cx.listener(|this, _, _, cx| {
+                    this.status.clear();
+                    cx.notify();
+                })),
+            ));
         }
         if !self.error.is_empty() && !active {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(&self.error).size(16.0).color(INK));
+            let text = self.error.clone();
+            col = col.child(render_banner(
+                "error-banner",
+                &text,
+                true,
+                Some(cx.listener(|this, _, _, cx| {
+                    this.error.clear();
+                    cx.notify();
+                })),
+            ));
         }
         if !self.update_note.is_empty() && !active {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(&self.update_note).size(16.0).color(INK_DIM));
+            col = col.child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_DIM_HEX))
+                    .child(self.update_note.clone()),
+            );
         }
 
         if !active {
-            self.settings(ui);
+            col = col.child(self.render_settings(cx));
         }
-        ui.add_space(8.0);
+
+        col.into_any_element()
     }
 
-    /// Toujours visible en bas de la fenêtre, quelle que soit la hauteur du formulaire.
-    fn actions(&mut self, ui: &mut egui::Ui) {
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let current_minutes = self.parsed_minutes();
+        let mut duration_row = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
+        for m in PRESETS {
+            let selected = current_minutes == Some(m);
+            duration_row = duration_row.child(
+                chip_el(format!("preset-{m}"), &m.to_string(), selected).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.minutes = m.to_string();
+                        this.active_field = None;
+                        this.error.clear();
+                        this.persist();
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        duration_row = duration_row
+            .child(
+                div().pl(px(4.0)).child(
+                    render_field(
+                        "field-minutes",
+                        &self.minutes,
+                        "45",
+                        46.0,
+                        true,
+                        self.active_field == Some(ActiveField::Minutes),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.active_field = Some(ActiveField::Minutes);
+                            this.menu_open = false;
+                            cx.notify();
+                        }),
+                    ),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_DIM_HEX))
+                    .child("min"),
+            );
+
+        // Courbes
+        let mut curve_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        for curve in FadeCurve::ALL {
+            let selected = curve == self.curve;
+            curve_row = curve_row.child(
+                chip_el(format!("curve-{curve:?}"), curve.label(), selected).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.curve = curve;
+                        this.active_field = None;
+                        this.persist();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let preview_mins = self.parsed_minutes().unwrap_or(45);
+        let preview_late = self.parsed_late().unwrap_or(10);
+        let preview_frac = fade::late_fraction((preview_mins * 60) as f32, preview_late);
+
+        // Actions de fin
+        let mut action_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        for action in SleepAction::ALL {
+            let selected = action == self.action;
+            action_row = action_row.child(
+                chip_el(format!("action-{action:?}"), action.label(), selected).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.action = action;
+                        this.active_field = None;
+                        this.persist();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let mut form = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .pt(px(14.0))
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(group_label("Durée"))
+                    .child(duration_row),
+            )
+            .child({
+                let mut curve_sec = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(group_label("Courbe"))
+                    .child(curve_row)
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(rgb(INK_DIM_HEX))
+                            .child(self.curve.detail()),
+                    )
+                    .child(render_curve_preview(self.curve, preview_frac, None));
+
+                if self.curve == FadeCurve::LateFade {
+                    let mut late_row = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(rgb(INK_HEX))
+                                .child("Pendant"),
+                        )
+                        .child(
+                            render_field(
+                                "field-late",
+                                &self.late,
+                                "10",
+                                46.0,
+                                true,
+                                self.active_field == Some(ActiveField::Late),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    window.focus(&this.focus_handle);
+                                    this.active_field = Some(ActiveField::Late);
+                                    this.menu_open = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(rgb(INK_HEX))
+                                .child("minutes"),
+                        );
+                    if let (Some(total_m), Some(late_m)) =
+                        (self.parsed_minutes(), self.parsed_late())
+                    {
+                        if late_m > total_m {
+                            late_row = late_row.child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(INK_DIM_HEX))
+                                    .child(format!("(limité à {total_m} min)")),
+                            );
+                        }
+                    }
+                    curve_sec = curve_sec.child(late_row);
+                }
+                curve_sec
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(group_label("À la fin"))
+                    .child(action_row)
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(rgb(INK_DIM_HEX))
+                            .child(self.action.detail()),
+                    ),
+            );
+
+        // Google TV
+        let mut tv_sec = div().flex().flex_col().gap(px(8.0)).child(
+            render_toggle("toggle-tv", self.tv_enabled, "Éteindre la Google TV").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.tv_enabled = !this.tv_enabled;
+                    this.active_field = None;
+                    this.error.clear();
+                    this.persist();
+                    cx.notify();
+                }),
+            ),
+        );
+        if self.tv_enabled {
+            tv_sec = tv_sec.child(self.render_tv_settings(cx));
+        }
+        form = form.child(tv_sec);
+
+        // Démarrage Windows
+        form = form.child(
+            render_toggle("toggle-startup", self.startup, "Ouvrir au démarrage de Windows")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let next = !this.startup;
+                    match crate::startup::set_enabled(next) {
+                        Ok(()) => {
+                            this.startup = next;
+                            this.error.clear();
+                            this.persist();
+                        }
+                        Err(err) => {
+                            this.startup = crate::startup::is_enabled();
+                            this.error = format!("Démarrage automatique impossible ({err}).");
+                        }
+                    }
+                    cx.notify();
+                })),
+        );
+
+        form.into_any_element()
+    }
+
+    fn render_tv_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let search_label = if self.searching {
+            "Recherche"
+        } else {
+            "Chercher"
+        };
+        let ip_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .child(
+                div().flex_1().child(
+                    render_field(
+                        "field-ip",
+                        &self.ip,
+                        "adresse IP",
+                        160.0,
+                        false,
+                        self.active_field == Some(ActiveField::Ip),
+                    )
+                    .w_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.active_field = Some(ActiveField::Ip);
+                            this.menu_open = false;
+                            cx.notify();
+                        }),
+                    ),
+                ),
+            )
+            .child(
+                chip_el("tv-search", search_label, false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.active_field = None;
+                        this.discover_open = true;
+                        this.about_open = false;
+                        this.menu_open = false;
+                        this.begin_search();
+                        cx.notify();
+                    },
+                )),
+            );
+
+        let mut col = div().flex().flex_col().gap(px(8.0)).child(ip_row);
+
+        if self.tv_paired {
+            col = col.child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_DIM_HEX))
+                    .child("La télé est appairée."),
+            );
+        }
+
+        let mut btn_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        if self.pairing.is_none() && self.pair_page.is_none() {
+            let pair_label = if self.tv_paired {
+                "Appairer à nouveau"
+            } else {
+                "Appairer"
+            };
+            btn_row = btn_row.child(chip_el("tv-pair", pair_label, false).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.active_field = None;
+                    let ip = this.ip.trim().to_string();
+                    if ip.is_empty() {
+                        this.error = "Indiquez l'adresse de la télé.".into();
+                    } else {
+                        match PairPage::open(&ip) {
+                            Ok(page) => {
+                                this.pair_page = Some(page);
+                                this.about_open = false;
+                                this.discover_open = false;
+                                this.menu_open = false;
+                                this.error.clear();
+                            }
+                            Err(err) => {
+                                this.error = format!("Page du téléphone indisponible ({err}).");
+                                this.start_handshake();
+                            }
+                        }
+                    }
+                    cx.notify();
+                },
+            )));
+        }
+
+        let on_label = if matches!(self.tv_job, Some(TvJob::On)) {
+            "Allumage"
+        } else {
+            "Allumer"
+        };
+        btn_row = btn_row.child(chip_el("tv-on", on_label, false).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.begin_tv(TvJob::On);
+                cx.notify();
+            },
+        )));
+
+        if self.tv_paired {
+            let off_label = if matches!(self.tv_job, Some(TvJob::Off)) {
+                "Extinction"
+            } else {
+                "Éteindre"
+            };
+            btn_row = btn_row.child(chip_el("tv-off", off_label, false).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.begin_tv(TvJob::Off);
+                    cx.notify();
+                },
+            )));
+        }
+
+        col.child(btn_row).into_any_element()
+    }
+
+    fn render_footer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let view = self.session.view();
         let active = matches!(view.phase, Phase::Running | Phase::Finishing);
         let muted = view.phase == Phase::Muted;
-        let button_label = if muted {
+        let label = if muted {
             "Rétablir le son"
         } else if active && self.session.cancel_requested() {
             "Annulation"
@@ -610,364 +1595,304 @@ impl SleepApp {
         } else {
             "Commencer"
         };
+        let is_start = label == "Commencer";
         let brass = !active || muted;
-        if action_button(ui, button_label, brass, button_label == "Commencer").clicked() {
+
+        let mut btn = div()
+            .id("primary-action")
+            .cursor(CursorStyle::PointingHand)
+            .w_full()
+            .h(px(46.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(15.0))
+            .text_color(if brass {
+                rgb(ON_BRASS_HEX)
+            } else {
+                rgb(INK_HEX)
+            });
+
+        if is_start {
+            btn = btn.bg(linear_gradient(
+                90.0,
+                linear_color_stop(rgb(0xC48E66), 0.0),
+                linear_color_stop(rgb(0xD09680), 1.0),
+            ));
+        } else if brass {
+            btn = btn
+                .bg(rgb(BRASS_HEX))
+                .hover(|s| s.bg(rgb(BRASS_HOVER_HEX)));
+        } else {
+            btn = btn
+                .bg(rgb(SURFACE_HEX))
+                .hover(|s| s.bg(rgb(SURFACE_HOVER_HEX)));
+        }
+
+        btn.on_click(cx.listener(move |this, _, _, cx| {
             if muted {
-                self.session.restore_sound();
+                this.session.restore_sound();
             } else if active {
-                self.session.cancel();
+                this.session.cancel();
             } else {
-                self.try_start();
+                this.try_start();
             }
-        }
+            cx.notify();
+        }))
+        .child(label)
+        .into_any_element()
     }
 
-    fn quit(&mut self, ctx: &egui::Context) {
-        self.persist();
-        self.session.shutdown();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    fn render_overlays(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.menu_open {
+            return Some(self.render_menu_overlay(cx));
+        }
+        if self.about_open {
+            return Some(self.render_about_modal(cx));
+        }
+        if self.discover_open {
+            return Some(self.render_discover_modal(cx));
+        }
+        if self.pair_page.is_some() || self.pairing.is_some() {
+            return Some(self.render_pairing_modal(cx));
+        }
+        None
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(22.0);
-        group_label(ui, "Durée");
-        let current = self.parsed_minutes();
-        let mut picked = None;
-        ui.horizontal_wrapped(|ui| {
-            for minutes in PRESETS {
-                let selected = current == Some(minutes);
-                if chip(ui, &minutes.to_string(), selected).clicked() {
-                    picked = Some(minutes);
-                }
-            }
-            ui.add_space(6.0);
-            let response = field(ui, &mut self.minutes, 44.0, "45", true);
-            keep_digits(&mut self.minutes);
-            if response.changed() {
-                self.error.clear();
-            }
-            if response.lost_focus() && self.parsed_minutes().is_some() {
-                self.persist();
-            }
-            ui.label(egui::RichText::new("min").size(16.0).color(INK_DIM));
-        });
-        if let Some(minutes) = picked {
-            self.minutes = minutes.to_string();
-            self.error.clear();
-            self.persist();
-        }
-
-        ui.add_space(18.0);
-        group_label(ui, "Courbe");
-        let mut next_curve = None;
-        ui.horizontal_wrapped(|ui| {
-            for curve in FadeCurve::ALL {
-                if chip(ui, curve.label(), curve == self.curve).clicked() {
-                    next_curve = Some(curve);
-                }
-            }
-        });
-        if let Some(curve) = next_curve {
-            self.curve = curve;
-            self.persist();
-        }
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(self.curve.detail()).size(16.0).color(INK_DIM));
-        reveal(ui, "pendant", self.curve == FadeCurve::LateFade, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Pendant").size(16.0).color(INK));
-                let response = field(ui, &mut self.late, 44.0, "10", true);
-                keep_digits(&mut self.late);
-                if response.lost_focus() {
-                    self.persist();
-                }
-                ui.label(egui::RichText::new("minutes").size(16.0).color(INK));
-            });
-        });
-
-        ui.add_space(18.0);
-        group_label(ui, "À la fin");
-        let mut next_action = None;
-        ui.horizontal_wrapped(|ui| {
-            for action in SleepAction::ALL {
-                if chip(ui, action.label(), action == self.action).clicked() {
-                    next_action = Some(action);
-                }
-            }
-        });
-        if let Some(action) = next_action {
-            self.action = action;
-            self.persist();
-        }
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(self.action.detail()).size(16.0).color(INK_DIM));
-
-        ui.add_space(18.0);
-        if toggle(ui, self.tv_enabled, "Éteindre la Google TV").clicked() {
-            self.tv_enabled = !self.tv_enabled;
-            self.error.clear();
-            self.persist();
-        }
-        let tv_enabled = self.tv_enabled;
-        reveal(ui, "tele", tv_enabled, |ui| self.tv_settings(ui));
-
-        ui.add_space(10.0);
-        if toggle(ui, self.startup, "Ouvrir au démarrage de Windows").clicked() {
-            let next = !self.startup;
-            match crate::startup::set_enabled(next) {
-                Ok(()) => {
-                    self.startup = next;
-                    self.error.clear();
-                    self.persist();
-                }
-                Err(err) => {
-                    self.startup = crate::startup::is_enabled();
-                    self.error = format!("Démarrage automatique impossible ({err}).");
-                }
-            }
-        }
+    fn render_menu_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("menu-scrim")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(64.0))
+                    .right(px(22.0))
+                    .w(px(160.0))
+                    .bg(rgb(PAPER_HEX))
+                    .border_1()
+                    .border_color(rgb(INK_DIM_HEX))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(menu_item("menu-about", "À propos").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.menu_open = false;
+                            this.about_open = true;
+                            this.discover_open = false;
+                            cx.notify();
+                        },
+                    )))
+                    .child(menu_item("menu-github", "GitHub").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.menu_open = false;
+                            open_github();
+                            cx.notify();
+                        },
+                    )))
+                    .child(div().h(px(1.0)).w_full().bg(rgb(SURFACE_HEX)))
+                    .child(menu_item("menu-quit", "Quitter").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.menu_open = false;
+                            this.quit(cx);
+                        },
+                    ))),
+            )
+            .into_any_element()
     }
 
-    fn tv_settings(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
-        let mut search = false;
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 36.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                let search_label = if self.searching { "Recherche" } else { "Chercher" };
-                search = chip(ui, search_label, false).clicked();
-                let width = ui.available_width() - 8.0;
-                let response = field(ui, &mut self.ip, width, "adresse IP", false);
-                if response.changed() {
-                    self.error.clear();
-                    self.mac.clear();
-                    self.learn_tried = false;
-                }
-                if response.lost_focus() {
-                    self.persist();
-                }
-            },
-        );
-        if search {
-            self.discover_open = true;
-            self.about_open = false;
-            self.begin_search();
-        }
-        if self.tv_paired {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("La télé est appairée.").size(16.0).color(INK_DIM));
-        }
-        ui.add_space(8.0);
-        let mut pair = false;
-        let mut job = None;
-        ui.horizontal_wrapped(|ui| {
-            let pair_label = if self.tv_paired { "Appairer à nouveau" } else { "Appairer" };
-            if self.pairing.is_none() && self.pair_page.is_none() && chip(ui, pair_label, false).clicked() {
-                pair = true;
-            }
-            let on_label = if matches!(self.tv_job, Some(TvJob::On)) { "Allumage" } else { "Allumer" };
-            if chip(ui, on_label, false).clicked() {
-                job = Some(TvJob::On);
-            }
-            if self.tv_paired {
-                let off_label = if matches!(self.tv_job, Some(TvJob::Off)) { "Extinction" } else { "Éteindre" };
-                if chip(ui, off_label, false).clicked() {
-                    job = Some(TvJob::Off);
-                }
-            }
-        });
-        if let Some(job) = job {
-            self.begin_tv(job);
-        }
-        if pair {
-            let ip = self.ip.trim().to_string();
-            if ip.is_empty() {
-                self.error = "Indiquez l'adresse de la télé.".into();
-            } else {
-                match PairPage::open(&ip) {
-                    Ok(page) => {
-                        self.pair_page = Some(page);
-                        self.about_open = false;
-                        self.discover_open = false;
-                        self.error.clear();
-                    }
-                    Err(err) => {
-                        self.error = format!("Page du téléphone indisponible ({err}).");
-                        self.start_handshake();
-                    }
-                }
-            }
-        }
-    }
-
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        let mut quit = false;
-        let view = self.session.view();
-        // Au repos le logo est plein ; pendant le compte, il se remplit avec le temps écoulé.
-        let target = match view.phase {
-            Phase::Running | Phase::Finishing if !view.total.is_zero() => {
-                1.0 - view.remaining.as_secs_f32() / view.total.as_secs_f32()
-            }
-            _ => preview_progress().unwrap_or(1.0),
-        };
-        // Retour en douceur à la pleine lumière quand on annule.
-        let progress = ui
-            .ctx()
-            .animate_value_with_time(egui::Id::new("logo-progress"), target.clamp(0.0, 1.0), 0.6);
-        let logo = self.logo.take();
-        egui::menu::bar(ui, |ui| {
-            let entries = |ui: &mut egui::Ui| {
-                if ui.button("À propos").clicked() {
-                    self.about_open = true;
-                    self.discover_open = false;
-                    ui.close_menu();
-                }
-                if ui.button("GitHub").clicked() {
-                    open_github();
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Quitter").clicked() {
-                    quit = true;
-                    ui.close_menu();
-                }
-            };
-            // Le logo tient lieu de nom et ouvre le menu, comme le mot qu'il remplace.
-            match &logo {
-                Some(logo) => {
-                    // Au moins la moitié de la largeur : le logo est la tête de la fenêtre.
-                    let width = (ui.available_width() * 0.6).clamp(220.0, 400.0);
-                    let size = egui::vec2(width, width * logo.aspect());
-                    let button = egui::Button::new("").frame(false).min_size(size);
-                    let response = egui::menu::menu_custom_button(ui, button, entries).response;
-                    let hover = hover_amount(ui, &response);
-                    let time = ui.input(|input| input.time) as f32;
-                    let rect = egui::Rect::from_min_size(response.rect.min, size);
-                    logo.paint(ui.painter(), rect, time, progress, hover);
-                    response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                }
-                None => {
-                    ui.menu_button("Nemuru", entries);
-                }
-            }
-        });
-        self.logo = logo;
-        if quit {
-            self.quit(ui.ctx());
-        }
-    }
-
-    fn overlays(&mut self, ctx: &egui::Context) {
-        let pairing = self.pair_page.is_some() || self.pairing.is_some();
-        let open = self.about_open || self.discover_open || pairing;
-        let shade = ctx.animate_bool_with_time(egui::Id::new("scrim-shade"), open, 0.18);
-        if shade <= 0.0 {
-            return;
-        }
-        // Un clic à côté ferme les fenêtres d'information, jamais un appairage en cours.
-        if scrim(ctx, shade).clicked() && !pairing {
-            self.about_open = false;
-            self.discover_open = false;
-        }
-        self.about_modal(ctx);
-        self.discover_modal(ctx);
-        if pairing && !self.about_open && !self.discover_open {
-            self.pairing_modal(ctx);
-        }
-    }
-
-    fn about_modal(&mut self, ctx: &egui::Context) {
-        let mut close = false;
-        let mut github = false;
-        modal(ctx, "propos", self.about_open, |ui| {
-            ui.label(egui::RichText::new("Nemuru").size(22.0).color(INK));
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                    .size(16.0)
-                    .color(INK_DIM),
+    fn render_about_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .text_color(rgb(INK_HEX))
+                    .child("Nemuru"),
+            )
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_DIM_HEX))
+                    .child(format!("Version {} · GPUI", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_HEX))
+                    .child("Le volume baisse, puis l'ordinateur se met en veille."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .pt(px(12.0))
+                    .child(chip_el("about-gh", "GitHub", false).on_click(|_, _, _| {
+                        open_github();
+                    }))
+                    .child(chip_el("about-close", "Fermer", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.about_open = false;
+                            cx.notify();
+                        },
+                    ))),
             );
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new("Le volume baisse, puis l'ordinateur se met en veille.")
-                    .size(16.0)
-                    .color(INK),
-            );
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                if chip(ui, "GitHub", false).clicked() {
-                    github = true;
-                }
-                if chip(ui, "Fermer", false).clicked() {
-                    close = true;
-                }
-            });
-        });
-        if github {
-            open_github();
-        }
-        if close {
-            self.about_open = false;
-        }
+
+        modal_shell(
+            "about-scrim",
+            card.into_any_element(),
+            Some(cx.listener(|this, _, _, cx| {
+                this.about_open = false;
+                cx.notify();
+            })),
+        )
     }
 
-    fn discover_modal(&mut self, ctx: &egui::Context) {
+    fn render_discover_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let searching = self.searching;
         let note = self.discover_note.clone();
         let devices = self.devices.clone();
-        let current = self.ip.clone();
-        let mut picked = None;
-        let mut relaunch = false;
-        let mut close = false;
-        modal(ctx, "reseau", self.discover_open, |ui| {
-            ui.label(egui::RichText::new("Sur le réseau").size(22.0).color(INK));
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Les télés qui répondent ici.")
-                    .size(16.0)
-                    .color(INK_DIM),
+        let current_ip = self.ip.clone();
+        let time = self.started_at.elapsed().as_secs_f32();
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .text_color(rgb(INK_HEX))
+                    .child("Sur le réseau"),
+            )
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_DIM_HEX))
+                    .child("Les télés qui répondent ici."),
             );
-            ui.add_space(12.0);
-            if searching {
-                searching_dots(ui);
-            } else if !note.is_empty() {
-                ui.label(egui::RichText::new(note).size(16.0).color(INK));
+
+        if searching {
+            card = card.child(render_searching_dots(time));
+        } else if !note.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_HEX))
+                    .child(note),
+            );
+        }
+
+        if !devices.is_empty() {
+            let mut list = div()
+                .id("discover-list")
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .max_h(px(220.0))
+                .overflow_y_scroll();
+            for (idx, device) in devices.into_iter().enumerate() {
+                let selected = current_ip == device.ip;
+                let dev_clone = device.clone();
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("dev-{idx}")))
+                        .cursor(CursorStyle::PointingHand)
+                        .w_full()
+                        .h(px(40.0))
+                        .px(px(12.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .bg(if selected {
+                            rgb(INK_HEX)
+                        } else {
+                            rgb(SURFACE_HEX)
+                        })
+                        .hover(|s| {
+                            if selected {
+                                s
+                            } else {
+                                s.bg(rgb(SURFACE_HOVER_HEX))
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.mac.clear();
+                            this.learn_tried = false;
+                            this.ip = dev_clone.ip.clone();
+                            this.port = dev_clone.port;
+                            this.persist();
+                            this.discover_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(if selected {
+                                    rgb(PAPER_HEX)
+                                } else {
+                                    rgb(INK_HEX)
+                                })
+                                .child(device.name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(if selected {
+                                    rgb(SURFACE_HEX)
+                                } else {
+                                    rgb(INK_DIM_HEX)
+                                })
+                                .child(device.ip),
+                        ),
+                );
             }
-            for device in &devices {
-                ui.add_space(4.0);
-                if device_row(ui, &device.name, &device.ip, current == device.ip).clicked() {
-                    picked = Some(device.clone());
-                }
-            }
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                if !searching && chip(ui, "Relancer", false).clicked() {
-                    relaunch = true;
-                }
-                if chip(ui, "Fermer", false).clicked() {
-                    close = true;
-                }
-            });
-        });
-        if let Some(device) = picked {
-            self.mac.clear();
-            self.learn_tried = false;
-            self.ip = device.ip;
-            self.port = device.port;
-            self.persist();
-            self.discover_open = false;
+            card = card.child(list);
         }
-        if relaunch {
-            self.begin_search();
+
+        let mut footer = div().flex().flex_row().gap(px(8.0)).pt(px(10.0));
+        if !searching {
+            footer = footer.child(chip_el("disc-retry", "Relancer", false).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.begin_search();
+                    cx.notify();
+                },
+            )));
         }
-        if close {
-            self.discover_open = false;
-        }
+        footer = footer.child(chip_el("disc-close", "Fermer", false).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.discover_open = false;
+                cx.notify();
+            },
+        )));
+        card = card.child(footer);
+
+        modal_shell(
+            "discover-scrim",
+            card.into_any_element(),
+            Some(cx.listener(|this, _, _, cx| {
+                this.discover_open = false;
+                cx.notify();
+            })),
+        )
     }
 
-    fn pairing_modal(&mut self, ctx: &egui::Context) {
+    fn render_pairing_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let waiting = self.pairing.is_some();
         let url = self.pair_page.as_ref().map(|page| page.url().to_string());
         let matrix = self
@@ -975,195 +1900,686 @@ impl SleepApp {
             .as_ref()
             .map(|page| (page.modules().to_vec(), page.width()));
         let code = self.pair_code.clone();
-        let display = self.display.clone();
-        let mut show_code = false;
-        let mut close = false;
-        modal(ctx, "appairage", true, |ui| {
-            ui.label(egui::RichText::new("Appairage").size(22.0).color(INK));
-            ui.add_space(10.0);
-            if !waiting {
-                ui.label(
-                    egui::RichText::new(
-                        "Scannez ce code avec le téléphone, pendant que l'ordinateur est encore à l'écran.",
-                    )
-                    .size(16.0)
-                    .color(INK),
+        let copied = self.pair_url_copied;
+
+        let mut card = div().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .text_size(px(20.0))
+                .text_color(rgb(INK_HEX))
+                .child("Appairage"),
+        );
+
+        if !waiting {
+            card = card
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .text_color(rgb(INK_HEX))
+                        .child("Scannez ce code avec le téléphone, pendant que l'ordinateur est encore à l'écran."),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(INK_DIM_HEX))
+                        .child("La page est servie par Nemuru, sur ce réseau. Le code de la télé n'en sort pas."),
                 );
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "La page est servie par Nemuru, sur ce réseau. Le code de la télé n'en sort pas.",
-                    )
-                    .size(16.0)
-                    .color(INK_DIM),
-                );
-                ui.add_space(12.0);
-                if let Some((modules, width)) = matrix.as_ref() {
-                    paint_qr(ui, modules, *width);
-                    if let Some(url) = &url {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new(url).size(13.0).color(INK_DIM));
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new("Si la page ne s'ouvre pas, autorisez Nemuru sur le réseau privé.")
-                            .size(16.0)
-                            .color(INK_DIM),
+            if let Some((modules, width)) = matrix {
+                card = card.child(div().pt(px(4.0)).child(render_qr(modules, width)));
+                if let Some(url_str) = url {
+                    let link_label = if copied {
+                        format!("{url_str} · copié")
+                    } else {
+                        url_str.clone()
+                    };
+                    card = card.child(
+                        div()
+                            .id("pair-url")
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(12.0))
+                            .text_color(if copied {
+                                rgb(INK_HEX)
+                            } else {
+                                rgb(INK_DIM_HEX)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_str.clone()));
+                                this.pair_url_copied = true;
+                                cx.notify();
+                            }))
+                            .child(link_label),
                     );
                 }
-            } else {
-                ui.label(
-                    egui::RichText::new("La télé quitte l'image de l'ordinateur et montre un code.")
-                        .size(16.0)
-                        .color(INK),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("Saisissez-le sur le téléphone, ou tapez-le au clavier.")
-                        .size(16.0)
-                        .color(INK_DIM),
-                );
-                ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new(pairing_slots(&code))
-                        .size(40.0)
-                        .family(display)
-                        .color(INK),
+                card = card.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(INK_DIM_HEX))
+                        .child("Si la page ne s'ouvre pas, autorisez Nemuru sur le réseau privé."),
                 );
             }
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                if !waiting && chip(ui, "Afficher le code sur la télé", false).clicked() {
-                    show_code = true;
-                }
-                if chip(ui, "Fermer", false).clicked() {
-                    close = true;
-                }
-            });
-        });
-        if show_code {
-            self.start_handshake();
+        } else {
+            card = card
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .text_color(rgb(INK_HEX))
+                        .child("La télé quitte l'image de l'ordinateur et montre un code."),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(INK_DIM_HEX))
+                        .child("Saisissez-le sur le téléphone, ou tapez-le au clavier."),
+                )
+                .child(
+                    div()
+                        .pt(px(8.0))
+                        .font_family("Georgia")
+                        .text_size(px(34.0))
+                        .text_color(rgb(INK_HEX))
+                        .child(pairing_slots(&code)),
+                );
         }
-        if close {
-            self.end_pairing();
+
+        let mut footer = div().flex().flex_row().flex_wrap().gap(px(8.0)).pt(px(12.0));
+        if !waiting {
+            footer = footer.child(
+                chip_el("pair-show", "Afficher le code sur la télé", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.start_handshake();
+                        cx.notify();
+                    },
+                )),
+            );
         }
+        footer = footer.child(chip_el("pair-close", "Fermer", false).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.end_pairing();
+                cx.notify();
+            },
+        )));
+        card = card.child(footer);
+
+        // Un clic à côté n'interrompt jamais un appairage en cours.
+        modal_shell(
+            "pair-scrim",
+            card.into_any_element(),
+            None::<fn(&gpui::MouseDownEvent, &mut Window, &mut App)>,
+        )
     }
 }
 
-/// Fondu à l'ouverture et à la fermeture : `open` à faux laisse la fenêtre s'effacer.
-fn modal(ctx: &egui::Context, id: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
-    let mut open = open;
-    let width = (ctx.screen_rect().width() - 96.0).clamp(260.0, 400.0);
-    egui::Window::new(id)
-        .id(egui::Id::new(id))
-        .open(&mut open)
-        .order(egui::Order::Foreground)
-        .title_bar(false)
-        .resizable(false)
-        .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .frame(
-            egui::Frame::NONE
-                .fill(PAPER)
-                .inner_margin(egui::Margin::same(24))
-                .stroke(egui::Stroke::new(1.0_f32, INK_DIM)),
-        )
-        .show(ctx, |ui| {
-            ui.set_min_width(width);
-            ui.set_max_width(width);
-            add(ui);
-        });
-}
+impl Render for SleepApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wave_time = self.started_at.elapsed().as_secs_f32() * 0.35;
 
-fn scrim(ctx: &egui::Context, shade: f32) -> egui::Response {
-    let screen = ctx.screen_rect();
-    egui::Area::new(egui::Id::new("scrim"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
-        .fade_in(false)
-        .show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            let alpha = (160.0 * shade).round() as u8;
-            ui.painter()
-                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(alpha));
-            response
-        })
-        .inner
-}
+        let mut root = div()
+            .id("nemuru-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle);
+                    if this.active_field.is_some() {
+                        this.active_field = None;
+                        this.persist();
+                        cx.notify();
+                    }
+                }),
+            )
+            .relative()
+            .size_full()
+            .bg(rgb(PAPER_HEX))
+            .font_family("Segoe UI")
+            .text_color(rgb(INK_HEX))
+            // Fond animé GPU (trame de points sur plis de soie).
+            .child(
+                div().absolute().inset_0().child(
+                    canvas(
+                        move |bounds, _, _| bounds,
+                        move |bounds, _, window, _| {
+                            waves::paint(window, bounds, wave_time);
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+            // Contenu principal : en-tête + formulaire défilant + bouton Commencer épinglé.
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .px(px(22.0))
+                    .pt(px(18.0))
+                    .pb(px(20.0))
+                    .child(self.render_header(cx))
+                    .child(
+                        div()
+                            .id("body-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .pt(px(10.0))
+                            .pb(px(12.0))
+                            .child(self.render_body(cx)),
+                    )
+                    .child(div().pt(px(10.0)).child(self.render_footer(cx))),
+            );
 
-/// Section qui se déplie et se replie en glissant, au lieu d'apparaître d'un coup.
-fn reveal(ui: &mut egui::Ui, id: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
-    let id = ui.make_persistent_id(id);
-    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
-    state.set_open(open);
-    state.show_body_unindented(ui, add);
-}
-
-/// Trois points qui respirent, dans l'esprit de la trame du fond.
-fn searching_dots(ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 22.0), egui::Sense::hover());
-        let time = ui.input(|input| input.time) as f32;
-        for index in 0..3 {
-            let phase = time * 3.2 - index as f32 * 0.7;
-            let glow = 0.5 + 0.5 * phase.sin();
-            let center = egui::pos2(rect.left() + 5.0 + index as f32 * 12.0, rect.center().y);
-            ui.painter()
-                .circle_filled(center, 2.5 + glow * 1.5, blend(SURFACE_HOVER, INK, glow));
+        if let Some(overlay) = self.render_overlays(cx) {
+            root = root.child(overlay);
         }
-        ui.label(egui::RichText::new("Recherche").size(16.0).color(INK_DIM));
-    });
-    ui.ctx().request_repaint();
+
+        root
+    }
 }
 
-/// Une ligne par appareil : le nom à gauche, l'adresse à droite.
-fn device_row(ui: &mut egui::Ui, name: &str, ip: &str, selected: bool) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
-    let hover = hover_amount(ui, &response);
-    let pick = ui.ctx().animate_bool_with_time(response.id.with("pick"), selected, 0.18);
-    let fill = blend(blend(SURFACE, SURFACE_HOVER, hover), INK, pick);
-    let ink = blend(INK, PAPER, pick);
-    let dim = blend(INK_DIM, SURFACE, pick);
-    ui.painter().rect_filled(rect, 0.0, fill);
-    let font = egui::FontId::new(16.0, egui::FontFamily::Proportional);
-    let name_rect = ui.painter().text(
-        rect.left_center() + egui::vec2(14.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        name,
-        font.clone(),
-        ink,
-    );
-    // L'adresse prend la place qui reste, et se termine par « … » si elle déborde.
-    let room = (rect.right() - 14.0 - (name_rect.right() + 20.0)).max(0.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(ip.to_owned(), font, dim);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-    let galley = ui.fonts(|fonts| fonts.layout_job(job));
-    let at = egui::pos2(rect.right() - 14.0 - galley.size().x, rect.center().y - galley.size().y / 2.0);
-    ui.painter().galley(at, galley, dim);
-    focus_ring(ui, &response, rect);
-    response
+fn group_label(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(14.0))
+        .text_color(rgb(INK_HEX))
+        .child(text)
 }
 
-fn paint_qr(ui: &mut egui::Ui, modules: &[bool], width: usize) {
+fn chip_el(id: impl Into<SharedString>, label: &str, selected: bool) -> gpui::Stateful<gpui::Div> {
+    let label = label.to_owned();
+    let mut el = div()
+        .id(id.into())
+        .cursor(CursorStyle::PointingHand)
+        .px(px(12.0))
+        .h(px(34.0))
+        .min_w(px(36.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(14.0));
+    if selected {
+        el = el.bg(rgb(INK_HEX)).text_color(rgb(PAPER_HEX));
+    } else {
+        el = el
+            .bg(rgb(SURFACE_HEX))
+            .text_color(rgb(INK_HEX))
+            .hover(|s| s.bg(rgb(SURFACE_HOVER_HEX)));
+    }
+    el.child(label)
+}
+
+fn render_field(
+    id: &'static str,
+    value: &str,
+    hint: &str,
+    width: f32,
+    centered: bool,
+    focused: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let display = if value.is_empty() {
+        hint.to_owned()
+    } else if focused {
+        format!("{value}|")
+    } else {
+        value.to_owned()
+    };
+    let text_color = if value.is_empty() {
+        rgb(INK_DIM_HEX)
+    } else {
+        rgb(INK_HEX)
+    };
+    let mut el = div()
+        .id(id)
+        .cursor(CursorStyle::IBeam)
+        .w(px(width))
+        .h(px(34.0))
+        .px(px(8.0))
+        .bg(rgb(WELL_HEX))
+        .border_b_2()
+        .border_color(if focused {
+            rgb(BRASS_HEX)
+        } else {
+            rgb(SURFACE_HOVER_HEX)
+        })
+        .flex()
+        .items_center()
+        .text_size(px(14.0))
+        .text_color(text_color);
+    if centered {
+        el = el.justify_center();
+    }
+    el.child(display)
+}
+
+fn render_toggle(id: &'static str, on: bool, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .cursor(CursorStyle::PointingHand)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .py(px(2.0))
+        .child(
+            div()
+                .w(px(16.0))
+                .h(px(16.0))
+                .bg(rgb(SURFACE_HEX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if on {
+                    div().w(px(16.0)).h(px(16.0)).bg(rgb(INK_HEX))
+                } else {
+                    div()
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(14.0))
+                .text_color(rgb(INK_HEX))
+                .child(label),
+        )
+}
+
+fn menu_item(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .cursor(CursorStyle::PointingHand)
+        .w_full()
+        .px(px(14.0))
+        .py(px(9.0))
+        .text_size(px(14.0))
+        .text_color(rgb(INK_HEX))
+        .hover(|s| s.bg(rgb(SURFACE_HOVER_HEX)))
+        .child(label)
+}
+
+fn render_banner(
+    id: &'static str,
+    text: &str,
+    is_error: bool,
+    on_dismiss: Option<impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>,
+) -> AnyElement {
+    let accent = if is_error {
+        rgb(ERROR_ACCENT_HEX)
+    } else {
+        rgb(BRASS_HEX)
+    };
+    let mut row = div()
+        .w_full()
+        .bg(rgb(WELL_HEX))
+        .border_l_4()
+        .border_color(accent)
+        .px(px(10.0))
+        .py(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(13.0))
+                .text_color(rgb(INK_HEX))
+                .child(text.to_owned()),
+        );
+    if let Some(dismiss) = on_dismiss {
+        row = row.child(
+            div()
+                .id(id)
+                .cursor(CursorStyle::PointingHand)
+                .px(px(6.0))
+                .text_size(px(15.0))
+                .text_color(rgb(INK_DIM_HEX))
+                .hover(|s| s.text_color(rgb(INK_HEX)))
+                .on_click(dismiss)
+                .child("×"),
+        );
+    }
+    row.into_any_element()
+}
+
+fn render_volume_bar(percent: u8) -> AnyElement {
+    let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .w_full()
+        .child(
+            div()
+                .text_size(px(14.0))
+                .text_color(rgb(INK_HEX))
+                .child(format!("Volume {percent} %")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h(px(6.0))
+                .bg(rgb(SURFACE_HEX))
+                .child(
+                    canvas(
+                        move |b, _, _| b,
+                        move |b, _, window, _| {
+                            let w = f32::from(b.size.width) * frac;
+                            if w > 0.5 {
+                                window.paint_quad(fill(
+                                    bounds(b.origin, size(px(w), b.size.height)),
+                                    rgb(INK_HEX),
+                                ));
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Courbe de baisse du volume peinte en GPU (`PathBuilder` + `paint_path`).
+fn render_curve_preview(
+    curve: FadeCurve,
+    late_fraction: f32,
+    progress: Option<f32>,
+) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(44.0))
+        .bg(rgb(WELL_HEX))
+        .border_1()
+        .border_color(rgb(SURFACE_HEX))
+        .child(
+            canvas(
+                move |b, _, _| b,
+                move |b, _, window, _| {
+                    let pad_x = 10.0_f32;
+                    let pad_y = 7.0_f32;
+                    let left = f32::from(b.origin.x) + pad_x;
+                    let top = f32::from(b.origin.y) + pad_y;
+                    let w = (f32::from(b.size.width) - pad_x * 2.0).max(2.0);
+                    let h = (f32::from(b.size.height) - pad_y * 2.0).max(2.0);
+                    let bottom = top + h;
+
+                    const SAMPLES: usize = 48;
+                    let mut pts = Vec::with_capacity(SAMPLES + 1);
+                    for i in 0..=SAMPLES {
+                        let t = i as f32 / SAMPLES as f32;
+                        let f = fade::volume_factor(t, curve, late_fraction);
+                        pts.push(point(px(left + t * w), px(bottom - f * h)));
+                    }
+
+                    // Repère discret du début de descente pour « Sur la fin ».
+                    if curve == FadeCurve::LateFade {
+                        let start_t = (1.0 - late_fraction.clamp(0.02, 1.0)).clamp(0.0, 1.0);
+                        if start_t > 0.02 && start_t < 0.98 {
+                            let x = left + start_t * w;
+                            window.paint_quad(fill(
+                                bounds(point(px(x), px(top)), size(px(1.0), px(h))),
+                                rgb(SURFACE_HOVER_HEX),
+                            ));
+                        }
+                    }
+
+                    // Nappe translucide sous la courbe.
+                    let mut area = PathBuilder::fill();
+                    area.move_to(point(px(left), px(bottom)));
+                    for p in &pts {
+                        area.line_to(*p);
+                    }
+                    area.line_to(point(px(left + w), px(bottom)));
+                    area.close();
+                    if let Ok(path) = area.build() {
+                        window.paint_path(path, rgba(0xC49A5C24));
+                    }
+
+                    if let Some(p) = progress {
+                        let p = p.clamp(0.0, 1.0);
+                        let sx = left + p * w;
+                        let sy = bottom - fade::volume_factor(p, curve, late_fraction) * h;
+                        let split = point(px(sx), px(sy));
+
+                        let mut past = PathBuilder::stroke(px(2.0));
+                        past.move_to(pts[0]);
+                        for pt in pts.iter().skip(1).filter(|pt| f32::from(pt.x) < sx) {
+                            past.line_to(*pt);
+                        }
+                        past.line_to(split);
+                        if let Ok(path) = past.build() {
+                            window.paint_path(path, rgb(BRASS_HEX));
+                        }
+
+                        let mut future = PathBuilder::stroke(px(1.5));
+                        future.move_to(split);
+                        for pt in pts.iter().filter(|pt| f32::from(pt.x) > sx) {
+                            future.line_to(*pt);
+                        }
+                        if let Ok(path) = future.build() {
+                            window.paint_path(path, rgb(INK_DIM_HEX));
+                        }
+
+                        let r = 3.5_f32;
+                        window.paint_quad(quad(
+                            bounds(point(px(sx - r), px(sy - r)), size(px(r * 2.0), px(r * 2.0))),
+                            Corners::all(px(r)),
+                            rgb(BRASS_HEX),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                    } else {
+                        let mut line = PathBuilder::stroke(px(1.75));
+                        line.move_to(pts[0]);
+                        for pt in pts.iter().skip(1) {
+                            line.line_to(*pt);
+                        }
+                        if let Ok(path) = line.build() {
+                            window.paint_path(path, rgb(INK_HEX));
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+fn render_searching_dots(time: f32) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div().w(px(36.0)).h(px(20.0)).child(
+                canvas(
+                    move |b, _, _| b,
+                    move |b, _, window, _| {
+                        let cy = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+                        for index in 0..3 {
+                            let phase = time * 3.2 - index as f32 * 0.7;
+                            let glow = 0.5 + 0.5 * phase.sin();
+                            let r = 2.5 + glow * 1.5;
+                            let cx = f32::from(b.origin.x) + 5.0 + index as f32 * 12.0;
+                            let color = blend_hex(SURFACE_HOVER_HEX, INK_HEX, glow);
+                            window.paint_quad(quad(
+                                bounds(
+                                    point(px(cx - r), px(cy - r)),
+                                    size(px(r * 2.0), px(r * 2.0)),
+                                ),
+                                Corners::all(px(r)),
+                                color,
+                                Edges::default(),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    },
+                )
+                .size_full(),
+            ),
+        )
+        .child(
+            div()
+                .text_size(px(14.0))
+                .text_color(rgb(INK_DIM_HEX))
+                .child("Recherche"),
+        )
+        .into_any_element()
+}
+
+fn render_qr(modules: Vec<bool>, width: usize) -> AnyElement {
     let quiet = 2usize;
     let cells = width + quiet * 2;
-    let scale = (240.0 / cells as f32).floor().max(3.0);
+    let scale = (210.0 / cells.max(1) as f32).floor().max(3.0);
     let side = cells as f32 * scale;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, INK);
-    let origin = rect.min + egui::vec2(quiet as f32 * scale, quiet as f32 * scale);
-    for y in 0..width {
-        for x in 0..width {
-            if modules.get(y * width + x).copied().unwrap_or(false) {
-                let min = origin + egui::vec2(x as f32 * scale, y as f32 * scale);
-                painter.rect_filled(
-                    egui::Rect::from_min_size(min, egui::vec2(scale, scale)),
-                    0.0,
-                    PAPER,
-                );
+    div()
+        .w(px(side))
+        .h(px(side))
+        .child(
+            canvas(
+                move |b, _, _| b,
+                move |b, _, window, _| {
+                    window.paint_quad(fill(b, rgb(INK_HEX)));
+                    let ox = f32::from(b.origin.x) + quiet as f32 * scale;
+                    let oy = f32::from(b.origin.y) + quiet as f32 * scale;
+                    for y in 0..width {
+                        for x in 0..width {
+                            if modules.get(y * width + x).copied().unwrap_or(false) {
+                                window.paint_quad(fill(
+                                    bounds(
+                                        point(px(ox + x as f32 * scale), px(oy + y as f32 * scale)),
+                                        size(px(scale), px(scale)),
+                                    ),
+                                    rgb(PAPER_HEX),
+                                ));
+                            }
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+fn modal_shell(
+    id: &'static str,
+    content: AnyElement,
+    on_scrim: Option<impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static>,
+) -> AnyElement {
+    let mut scrim = div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x000000A0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(28.0));
+    if let Some(handler) = on_scrim {
+        scrim = scrim.on_mouse_down(MouseButton::Left, handler);
+    }
+    scrim
+        .child(
+            div()
+                .w_full()
+                .max_w(px(360.0))
+                .bg(rgb(PAPER_HEX))
+                .border_1()
+                .border_color(rgb(INK_DIM_HEX))
+                .p(px(22.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(content),
+        )
+        .into_any_element()
+}
+
+fn blend_hex(from: u32, to: u32, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    let unpack = |hex: u32| {
+        [
+            ((hex >> 16) & 0xFF) as f32,
+            ((hex >> 8) & 0xFF) as f32,
+            (hex & 0xFF) as f32,
+        ]
+    };
+    let a = unpack(from);
+    let b = unpack(to);
+    Rgba {
+        r: (a[0] + (b[0] - a[0]) * t) / 255.0,
+        g: (a[1] + (b[1] - a[1]) * t) / 255.0,
+        b: (a[2] + (b[2] - a[2]) * t) / 255.0,
+        a: 1.0,
+    }
+    .into()
+}
+
+impl Tray {
+    fn install() -> anyhow::Result<Self> {
+        use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+        let _ = MenuEvent::receiver();
+        let menu = Menu::new();
+        let open_id = MenuId::new("open");
+        let extend_id = MenuId::new("extend");
+        let cancel_id = MenuId::new("cancel");
+        let quit_id = MenuId::new("quit");
+        let open = MenuItem::with_id(open_id.clone(), "Ouvrir", true, None);
+        let extend = MenuItem::with_id(extend_id.clone(), "+10 min", false, None);
+        let cancel = MenuItem::with_id(cancel_id.clone(), "Annuler", false, None);
+        let quit = MenuItem::with_id(quit_id.clone(), "Quitter", true, None);
+        menu.append(&open)?;
+        menu.append(&extend)?;
+        menu.append(&cancel)?;
+        menu.append(&quit)?;
+        let rgba_bytes = mark::rgba(32);
+        let icon = tray_icon::Icon::from_rgba(rgba_bytes, 32, 32)?;
+        let tray_icon = tray_icon::TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip("Nemuru")
+            .with_icon(icon)
+            .build()?;
+
+        Ok(Self {
+            icon: tray_icon,
+            extend,
+            cancel,
+            open_id,
+            extend_id,
+            cancel_id,
+            quit_id,
+            tip: "Nemuru".into(),
+        })
+    }
+}
+
+fn extract_hwnd(window: &Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn win32_show_window(hwnd_raw: isize, show: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+    };
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        if show {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
             }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
 }
@@ -1202,7 +2618,11 @@ fn one_per_name(list: Vec<CastDevice>) -> Vec<CastDevice> {
     let mut kept: Vec<CastDevice> = Vec::new();
     for device in &list {
         let v4 = device.ip.parse::<std::net::Ipv4Addr>().is_ok();
-        if (v4 || !has_v4(&device.name)) && !kept.iter().any(|seen| seen.name == device.name && seen.ip == device.ip) {
+        if (v4 || !has_v4(&device.name))
+            && !kept
+                .iter()
+                .any(|seen| seen.name == device.name && seen.ip == device.ip)
+        {
             kept.push(device.clone());
         }
     }
@@ -1229,432 +2649,11 @@ fn pairing_slots(code: &str) -> String {
     for (index, character) in code.chars().take(6).enumerate() {
         slots[index] = character;
     }
-    slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ")
-}
-
-impl eframe::App for SleepApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.session.poll();
-        if (ctx.zoom_factor() - 0.8).abs() > 0.001 {
-            ctx.set_zoom_factor(0.8);
-        }
-        self.poll_discover();
-        self.poll_pairing();
-        self.poll_tv();
-        self.poll_update();
-        self.poll_tray(ctx);
-        self.sync_tray();
-
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if self.about_open {
-                self.about_open = false;
-            } else if self.discover_open {
-                self.discover_open = false;
-            } else if self.pair_page.is_some() || self.pairing.is_some() {
-                self.end_pairing();
-            } else if self.session.is_active() {
-                self.session.cancel();
-            }
-        }
-
-        let active = self.session.is_active();
-        if active && !self.tucked && self.tray.is_some() && self.window_shown {
-            self.tucked = true;
-            self.window_shown = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        } else if !active && self.tucked {
-            self.tucked = false;
-        }
-
-        if ctx.input(|input| input.viewport().close_requested()) {
-            if active && self.tray.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.window_shown = false;
-            } else {
-                if !active {
-                    self.persist();
-                }
-                self.session.shutdown();
-            }
-        }
-
-        let shown = self.window_shown && !ctx.input(|input| input.viewport().minimized.unwrap_or(false));
-        // La soie bouge lentement : 30 images par seconde suffisent. Survols et
-        // fondus demandent eux-mêmes une image de plus tant qu'ils tournent.
-        let delay = if shown || self.pairing.is_some() || self.pair_page.is_some() {
-            Duration::from_millis(33)
-        } else if active {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_secs(20)
-        };
-        ctx.request_repaint_after(delay);
-
-        let screen = ctx.screen_rect();
-        let backdrop = ctx.layer_painter(egui::LayerId::background());
-        backdrop.rect_filled(screen, 0.0, PAPER);
-        let time = ctx.input(|input| input.time) as f32 * 0.35;
-        crate::waves::paint(&backdrop, screen, time);
-
-        egui::TopBottomPanel::bottom("actions")
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                left: 24,
-                right: 24,
-                top: 12,
-                bottom: 24,
-            }))
-            .show_separator_line(false)
-            .show(ctx, |ui| self.actions(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                left: 24,
-                right: 24,
-                top: 24,
-                bottom: 0,
-            }))
-            .show(ctx, |ui| {
-                self.menu_bar(ui);
-                ui.add_space(12.0);
-                let scroll = egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.body(ui));
-                let view = scroll.inner_rect;
-                let hidden_below = scroll.content_size.y - view.height() - scroll.state.offset.y;
-                edge_fade(ui.painter(), view, true, (scroll.state.offset.y / 24.0).clamp(0.0, 1.0));
-                edge_fade(ui.painter(), view, false, (hidden_below / 24.0).clamp(0.0, 1.0));
-            });
-        self.overlays(ctx);
-    }
-}
-
-impl Tray {
-    fn install(ctx: &egui::Context) -> anyhow::Result<Self> {
-        use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-        let _ = MenuEvent::receiver();
-        let menu = Menu::new();
-        let open_id = MenuId::new("open");
-        let cancel_id = MenuId::new("cancel");
-        let quit_id = MenuId::new("quit");
-        let open = MenuItem::with_id(open_id.clone(), "Ouvrir", true, None);
-        let cancel = MenuItem::with_id(cancel_id.clone(), "Annuler", false, None);
-        let quit = MenuItem::with_id(quit_id.clone(), "Quitter", true, None);
-        menu.append(&open)?;
-        menu.append(&cancel)?;
-        menu.append(&quit)?;
-        let rgba = mark::rgba(32);
-        let icon = tray_icon::Icon::from_rgba(rgba, 32, 32)?;
-        let tray_icon = tray_icon::TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_tooltip("Nemuru")
-            .with_icon(icon)
-            .build()?;
-
-        let ctx_clone = ctx.clone();
-        tray_icon::TrayIconEvent::set_event_handler(Some(move |_event| {
-            ctx_clone.request_repaint();
-        }));
-        let ctx_clone2 = ctx.clone();
-        tray_icon::menu::MenuEvent::set_event_handler(Some(move |_event| {
-            ctx_clone2.request_repaint();
-        }));
-
-        Ok(Self {
-            icon: tray_icon,
-            cancel,
-            open_id,
-            cancel_id,
-            quit_id,
-            tip: "Nemuru".into(),
-        })
-    }
-}
-
-fn install_fonts(ctx: &egui::Context) -> egui::FontFamily {
-    let mut fonts = egui::FontDefinitions::default();
-    let mut display = egui::FontFamily::Proportional;
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\georgia.ttf") {
-        fonts.font_data.insert(
-            "georgia".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        fonts
-            .families
-            .entry(egui::FontFamily::Name("display".into()))
-            .or_default()
-            .insert(0, "georgia".to_owned());
-        display = egui::FontFamily::Name("display".into());
-    }
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts.font_data.insert(
-            "segoe".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoe".to_owned());
-    }
-    ctx.set_fonts(fonts);
-    display
-}
-
-fn apply_look(ctx: &egui::Context) {
-    ctx.set_zoom_factor(0.8);
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 8.0);
-    style.spacing.interact_size.y = 36.0;
-    style.animation_time = 0.18;
-    style.visuals = visuals();
-    style.text_styles.insert(
-        egui::TextStyle::Body,
-        egui::FontId::new(16.0, egui::FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Button,
-        egui::FontId::new(16.0, egui::FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Small,
-        egui::FontId::new(16.0, egui::FontFamily::Proportional),
-    );
-    ctx.set_style(style);
-}
-
-fn visuals() -> egui::Visuals {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = PAPER;
-    visuals.panel_fill = PAPER;
-    visuals.extreme_bg_color = SURFACE;
-    visuals.faint_bg_color = SURFACE;
-    visuals.code_bg_color = SURFACE;
-    visuals.override_text_color = Some(INK);
-    visuals.hyperlink_color = INK;
-    visuals.selection.bg_fill = SURFACE_HOVER;
-    visuals.selection.stroke = egui::Stroke::new(2.0_f32, BRASS);
-    visuals.window_shadow = egui::Shadow::NONE;
-    visuals.popup_shadow = egui::Shadow::NONE;
-    for widget in [
-        &mut visuals.widgets.noninteractive,
-        &mut visuals.widgets.inactive,
-        &mut visuals.widgets.hovered,
-        &mut visuals.widgets.active,
-        &mut visuals.widgets.open,
-    ] {
-        widget.bg_stroke = egui::Stroke::NONE;
-        widget.fg_stroke = egui::Stroke::new(1.0_f32, INK);
-        widget.corner_radius = egui::CornerRadius::ZERO;
-    }
-    visuals.widgets.noninteractive.bg_fill = PAPER;
-    visuals.widgets.noninteractive.weak_bg_fill = PAPER;
-    visuals.widgets.inactive.bg_fill = SURFACE;
-    visuals.widgets.inactive.weak_bg_fill = SURFACE;
-    visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(2.0_f32, BRASS);
-    visuals.widgets.active.bg_fill = SURFACE;
-    visuals.widgets.active.weak_bg_fill = SURFACE;
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, BRASS);
-    visuals.window_corner_radius = egui::CornerRadius::ZERO;
-    visuals.menu_corner_radius = egui::CornerRadius::ZERO;
-    visuals
-}
-
-fn clock(ui: &mut egui::Ui, text: &str, family: egui::FontFamily) {
-    let size = 76.0;
-    let font = egui::FontId::new(size, family);
-    let digit = ui.ctx().fonts(|fonts| {
-        ('0'..='9')
-            .map(|ch| fonts.glyph_width(&font, ch))
-            .fold(0.0, f32::max)
-    });
-    let mut width = 0.0;
-    for ch in text.chars() {
-        width += if ch.is_ascii_digit() {
-            digit
-        } else {
-            ui.ctx().fonts(|fonts| fonts.glyph_width(&font, ch))
-        };
-    }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, size), egui::Sense::hover());
-    let mut x = rect.left();
-    for ch in text.chars() {
-        let slot_w = if ch.is_ascii_digit() {
-            digit
-        } else {
-            ui.ctx().fonts(|fonts| fonts.glyph_width(&font, ch))
-        };
-        let slot = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(slot_w, rect.height()));
-        ui.painter().text(
-            slot.center(),
-            egui::Align2::CENTER_CENTER,
-            ch.to_string(),
-            font.clone(),
-            INK,
-        );
-        x += slot_w;
-    }
-}
-
-fn group_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(16.0).color(INK));
-    ui.add_space(6.0);
-}
-
-fn chip(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
-    let font = egui::FontId::new(16.0, egui::FontFamily::Proportional);
-    let galley = ui
-        .ctx()
-        .fonts(|fonts| fonts.layout_no_wrap(label.to_owned(), font.clone(), INK));
-    let size = galley.size() + egui::vec2(28.0, 16.0);
-    let (rect, response) = ui.allocate_exact_size(size.max(egui::vec2(36.0, 36.0)), egui::Sense::click());
-    let hover = hover_amount(ui, &response);
-    let pick = ui.ctx().animate_bool_with_time(response.id.with("pick"), selected, 0.18);
-    let fill = blend(blend(SURFACE, SURFACE_HOVER, hover), INK, pick);
-    let color = blend(INK, PAPER, pick);
-    ui.painter().rect_filled(rect, 0.0, fill);
-    ui.painter().text(
-        rect.center() + egui::vec2(0.0, if response.is_pointer_button_down_on() { 1.0 } else { 0.0 }),
-        egui::Align2::CENTER_CENTER,
-        label,
-        font,
-        color,
-    );
-    focus_ring(ui, &response, rect);
-    response
-}
-
-fn action_button(ui: &mut egui::Ui, label: &str, brass: bool, sunset: bool) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::click());
-    let hover = hover_amount(ui, &response);
-    let press = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("press"), response.is_pointer_button_down_on(), 0.06);
-    let lift = 0.045 * hover * (1.0 - press) - 0.06 * press;
-    if sunset {
-        paint_sunset(ui.painter(), rect, rect.left(), rect.width(), lift);
-    } else {
-        let fill = if !brass {
-            blend(SURFACE, SURFACE_HOVER, hover.max(press))
-        } else {
-            blend(blend(BRASS, BRASS_HOVER, hover), BRASS_PRESS, press)
-        };
-        ui.painter().rect_filled(rect, 0.0, fill);
-    }
-    let color = if brass { ON_BRASS } else { INK };
-    ui.painter().text(
-        rect.center() + egui::vec2(0.0, if response.is_pointer_button_down_on() { 1.0 } else { 0.0 }),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::new(16.0, egui::FontFamily::Proportional),
-        color,
-    );
-    focus_ring(ui, &response, rect);
-    response
-}
-
-/// Champ de saisie : un creux plus sombre que le papier, souligné d'un filet
-/// qui s'éclaire au focus. On le distingue d'un coup d'œil des puces.
-fn field(ui: &mut egui::Ui, text: &mut String, width: f32, hint: &str, digits: bool) -> egui::Response {
-    let mut edit = egui::TextEdit::singleline(text)
-        .desired_width(width)
-        .min_size(egui::vec2(width.min(ui.available_width()), 36.0))
-        .vertical_align(egui::Align::Center)
-        .background_color(WELL)
-        .hint_text(hint);
-    if digits {
-        edit = edit.horizontal_align(egui::Align::Center).char_limit(3);
-    }
-    let response = ui.add(edit);
-    let lit = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("lit"), response.has_focus(), 0.14);
-    let hover = hover_amount(ui, &response);
-    let rect = response.rect;
-    let line = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.bottom() - 1.0 - lit),
-        rect.right_bottom(),
-    );
-    ui.painter()
-        .rect_filled(line, 0.0, blend(blend(SURFACE_HOVER, INK_DIM, hover), INK, lit));
-    response
-}
-
-/// Le texte qui défile s'efface au bord au lieu d'être tranché net.
-/// `strength` vaut 0 quand rien n'est caché de ce côté.
-fn edge_fade(painter: &egui::Painter, view: egui::Rect, top: bool, strength: f32) {
-    if strength <= 0.0 {
-        return;
-    }
-    let depth = 28.0;
-    let solid = egui::Color32::from_rgba_unmultiplied(PAPER.r(), PAPER.g(), PAPER.b(), (230.0 * strength) as u8);
-    let (edge_y, inner_y) = if top {
-        (view.top(), view.top() + depth)
-    } else {
-        (view.bottom(), view.bottom() - depth)
-    };
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(egui::pos2(view.left() - 24.0, edge_y), solid);
-    mesh.colored_vertex(egui::pos2(view.right() + 24.0, edge_y), solid);
-    mesh.colored_vertex(egui::pos2(view.left() - 24.0, inner_y), egui::Color32::TRANSPARENT);
-    mesh.colored_vertex(egui::pos2(view.right() + 24.0, inner_y), egui::Color32::TRANSPARENT);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-/// Survol fondu : 0 au repos, 1 sous le pointeur ou pendant l'appui.
-fn hover_amount(ui: &egui::Ui, response: &egui::Response) -> f32 {
-    let hot = response.hovered() || response.is_pointer_button_down_on();
-    ui.ctx().animate_bool_with_time(response.id.with("hover"), hot, 0.12)
-}
-
-fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
-    let [r, g, b] = mix_rgb([from.r(), from.g(), from.b()], [to.r(), to.g(), to.b()], t);
-    egui::Color32::from_rgb(r.round() as u8, g.round() as u8, b.round() as u8)
-}
-
-fn toggle(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::click());
-    let box_rect = egui::Rect::from_min_size(
-        rect.min + egui::vec2(0.0, 5.0),
-        egui::vec2(18.0, 18.0),
-    );
-    let hover = hover_amount(ui, &response);
-    let fill = ui.ctx().animate_bool_with_time(response.id.with("on"), on, 0.16);
-    ui.painter()
-        .rect_filled(box_rect, 0.0, blend(SURFACE, SURFACE_HOVER, hover));
-    // Le carré clair grandit depuis le centre quand on coche.
-    if fill > 0.0 {
-        let inner = egui::Rect::from_center_size(box_rect.center(), box_rect.size() * fill);
-        ui.painter().rect_filled(inner, 0.0, INK);
-    }
-    ui.painter().text(
-        rect.left_center() + egui::vec2(28.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::new(16.0, egui::FontFamily::Proportional),
-        INK,
-    );
-    focus_ring(ui, &response, box_rect.expand(3.0));
-    response
-}
-
-fn focus_ring(ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(3.0),
-            0.0,
-            egui::Stroke::new(2.0_f32, BRASS),
-            egui::StrokeKind::Outside,
-        );
-    }
+    slots
+        .iter()
+        .map(|slot| slot.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn format_clock(remaining: Duration) -> String {
@@ -1662,14 +2661,6 @@ fn format_clock(remaining: Duration) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// Bande étroite : ambre, laiton, reste de rose. La valeur reste assez haute
-/// pour que le texte sombre du bouton passe partout, y compris au survol et à l'appui.
-const DUSK: [u8; 3] = [196, 142, 102];
-const SUN: [u8; 3] = [214, 168, 110];
-const GLOW: [u8; 3] = [208, 150, 128];
-
-/// Build de développement seulement : `NEMURU_APERCU=0.4` montre le logo rempli
-/// à 40 % sans lancer de vrai compte (qui finirait en veille).
 #[cfg(debug_assertions)]
 fn preview_progress() -> Option<f32> {
     std::env::var("NEMURU_APERCU").ok()?.parse().ok()
@@ -1680,39 +2671,8 @@ fn preview_progress() -> Option<f32> {
     None
 }
 
-fn paint_sunset(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    span_left: f32,
-    span_width: f32,
-    lift: f32,
-) {
-    if rect.width() <= 0.5 || rect.height() <= 0.0 || span_width <= 0.0 {
-        return;
-    }
-    const COLS: usize = 16;
-    let mut mesh = egui::Mesh::default();
-    for col in 0..=COLS {
-        let x = rect.left() + rect.width() * (col as f32 / COLS as f32);
-        let t = ((x - span_left) / span_width).clamp(0.0, 1.0);
-        let top = sunset_color(t, 0.0, lift);
-        let bottom = sunset_color(t, 1.0, lift);
-        mesh.colored_vertex(egui::pos2(x, rect.top()), top);
-        mesh.colored_vertex(egui::pos2(x, rect.bottom()), bottom);
-        if col > 0 {
-            let i = mesh.vertices.len() as u32;
-            let left_top = i - 4;
-            let left_bottom = i - 3;
-            let right_top = i - 2;
-            let right_bottom = i - 1;
-            mesh.add_triangle(left_top, left_bottom, right_top);
-            mesh.add_triangle(left_bottom, right_bottom, right_top);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-fn sunset_color(t: f32, vertical: f32, lift: f32) -> egui::Color32 {
+#[cfg(test)]
+fn sunset_color(t: f32, vertical: f32, lift: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     let horizontal = if t < 0.5 {
         mix_rgb(DUSK, SUN, t / 0.5)
@@ -1721,13 +2681,14 @@ fn sunset_color(t: f32, vertical: f32, lift: f32) -> egui::Color32 {
     };
     let shade = 0.95 + vertical.clamp(0.0, 1.0) * 0.08 + lift;
     let channel = |value: f32| (value * shade).round().clamp(0.0, 255.0) as u8;
-    egui::Color32::from_rgb(
+    [
         channel(horizontal[0]),
         channel(horizontal[1]),
         channel(horizontal[2]),
-    )
+    ]
 }
 
+#[cfg(test)]
 fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
     [
@@ -1738,14 +2699,14 @@ fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [f32; 3] {
 }
 
 #[cfg(test)]
-fn contrast_ratio(background: egui::Color32, foreground: egui::Color32) -> f32 {
+fn contrast_ratio(background: [u8; 3], foreground: [u8; 3]) -> f32 {
     let lighter = relative_luminance(background).max(relative_luminance(foreground));
     let darker = relative_luminance(background).min(relative_luminance(foreground));
     (lighter + 0.05) / (darker + 0.05)
 }
 
 #[cfg(test)]
-fn relative_luminance(color: egui::Color32) -> f32 {
+fn relative_luminance(color: [u8; 3]) -> f32 {
     let channel = |value: u8| {
         let s = value as f32 / 255.0;
         if s <= 0.04045 {
@@ -1754,7 +2715,7 @@ fn relative_luminance(color: egui::Color32) -> f32 {
             ((s + 0.055) / 1.055).powf(2.4)
         }
     };
-    0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
 }
 
 #[cfg(test)]
@@ -1763,7 +2724,11 @@ mod devices {
     use crate::google_tv::CastDevice;
 
     fn device(name: &str, ip: &str) -> CastDevice {
-        CastDevice { name: name.into(), ip: ip.into(), port: 8009 }
+        CastDevice {
+            name: name.into(),
+            ip: ip.into(),
+            port: 8009,
+        }
     }
 
     #[test]
@@ -1800,7 +2765,9 @@ mod digits {
 
 #[cfg(test)]
 mod sunset_contrast {
-    use super::{contrast_ratio, sunset_color, ON_BRASS};
+    use super::{contrast_ratio, sunset_color};
+
+    const ON_BRASS: [u8; 3] = [22, 20, 18];
 
     #[test]
     fn button_text_stays_readable_across_the_sunset() {

@@ -1,7 +1,10 @@
 //! Fond de la fenêtre : trame de points sur des plis de soie.
 //! Le motif s'efface vers les bords, le texte reste au premier plan.
 
-use eframe::egui;
+use gpui::{
+    bounds, point, px, quad, size, transparent_black, BorderStyle, Bounds, Corners, Edges, Hsla,
+    Pixels, Rgba, Window,
+};
 
 const SPACING: f32 = 9.0;
 const UNIT: f32 = 520.0;
@@ -11,37 +14,45 @@ const MARK: f32 = 0.95;
 const PAPER: [u8; 3] = [22, 20, 18];
 const LIT: [u8; 3] = [214, 186, 148];
 
-pub fn paint(painter: &egui::Painter, rect: egui::Rect, time: f32) {
-    if rect.width() < SPACING || rect.height() < SPACING {
+pub fn paint(window: &mut Window, rect: Bounds<Pixels>, time: f32) {
+    let width: f32 = rect.size.width.into();
+    let height: f32 = rect.size.height.into();
+    if width < SPACING || height < SPACING {
         return;
     }
-    let cols = (rect.width() / SPACING).ceil().max(1.0);
-    let rows = (rect.height() / SPACING).ceil().max(1.0);
-    let origin_x = rect.left() + (rect.width() - cols * SPACING) * 0.5 + SPACING * 0.5;
-    let origin_y = rect.top() + (rect.height() - rows * SPACING) * 0.5 + SPACING * 0.5;
-    let center = egui::pos2(rect.width() * 0.5, rect.height() * 0.5);
-    let reach = (rect.width() * rect.width() + rect.height() * rect.height()).sqrt().max(1.0) * 0.5;
+    let origin_left: f32 = rect.origin.x.into();
+    let origin_top: f32 = rect.origin.y.into();
 
-    let mut shapes = Vec::with_capacity((cols * rows) as usize);
+    let cols = (width / SPACING).ceil().max(1.0);
+    let rows = (height / SPACING).ceil().max(1.0);
+    let origin_x = origin_left + (width - cols * SPACING) * 0.5 + SPACING * 0.5;
+    let origin_y = origin_top + (height - rows * SPACING) * 0.5 + SPACING * 0.5;
+    let center = (width * 0.5, height * 0.5);
+    let reach = (width * width + height * height).sqrt().max(1.0) * 0.5;
+
     let mut row = 0.0;
     while row < rows {
         let y = origin_y + row * SPACING;
         let mut col = 0.0;
         while col < cols {
             let x = origin_x + col * SPACING;
-            let sample = shade(x - rect.left(), y - rect.top(), center, reach, time);
+            let sample = shade(x - origin_left, y - origin_top, center, reach, time);
             if sample.alpha > 0.04 {
-                shapes.push(egui::Shape::circle_filled(
-                    egui::pos2(x, y),
-                    sample.radius,
+                let r = sample.radius;
+                let d = r * 2.0;
+                window.paint_quad(quad(
+                    bounds(point(px(x - r), px(y - r)), size(px(d), px(d))),
+                    Corners::all(px(r)),
                     mix(PAPER, LIT, sample.alpha),
+                    Edges::default(),
+                    transparent_black(),
+                    BorderStyle::Solid,
                 ));
             }
             col += 1.0;
         }
         row += 1.0;
     }
-    painter.extend(shapes);
 }
 
 struct Sample {
@@ -49,13 +60,16 @@ struct Sample {
     alpha: f32,
 }
 
-fn shade(x: f32, y: f32, center: egui::Pos2, reach: f32, time: f32) -> Sample {
+fn shade(x: f32, y: f32, center: (f32, f32), reach: f32, time: f32) -> Sample {
     // Les coins s'effacent : inutile d'y calculer la soie.
-    let dx = (x - center.x) / reach;
-    let dy = (y - center.y) / reach;
+    let dx = (x - center.0) / reach;
+    let dy = (y - center.1) / reach;
     let fade = 1.0 - smoothstep(0.5, 1.18, (dx * dx + dy * dy).sqrt());
-    if fade * 0.5 <= 0.04 {
-        return Sample { radius: 0.0, alpha: 0.0 };
+    if fade * 0.36 <= 0.04 {
+        return Sample {
+            radius: 0.0,
+            alpha: 0.0,
+        };
     }
 
     let (h, hx, hy) = surface(x, y, time);
@@ -72,13 +86,14 @@ fn shade(x: f32, y: f32, center: egui::Pos2, reach: f32, time: f32) -> Sample {
     let hy_l = light[1];
     let hz_l = light[2] + 1.0;
     let hlen = (hx_l * hx_l + hy_l * hy_l + hz_l * hz_l).sqrt();
-    let spec = pow160((nx * hx_l / hlen + ny * hy_l / hlen + nz * hz_l / hlen).clamp(0.0, 1.0)) * 0.92;
+    let spec =
+        pow160((nx * hx_l / hlen + ny * hy_l / hlen + nz * hz_l / hlen).clamp(0.0, 1.0)) * 0.92;
     let hollow = 0.7 + 0.3 * (h * 0.5 + 0.5).clamp(0.0, 1.0);
     let mut tone = (diffuse * hollow * 0.78 + spec).clamp(0.0, 1.0);
     tone = ((tone - 0.42) * 1.2 + 0.42).clamp(0.0, 1.0);
     let level = tone.powf(2.2);
 
-    let alpha = fade * (0.22 + 0.78 * level) * 0.5;
+    let alpha = fade * (0.18 + 0.82 * level) * 0.36;
     let radius = 0.5 * SPACING * MARK * level.sqrt().max(0.14);
 
     Sample { radius, alpha }
@@ -97,7 +112,6 @@ fn pow160(x: f32) -> f32 {
 }
 
 /// Hauteur de la soie et sa pente exacte (d/dx, d/dy), en une seule évaluation.
-/// Avant, la pente venait de quatre hauteurs voisines : cinq fois plus de sinus.
 fn surface(x: f32, y: f32, time: f32) -> (f32, f32, f32) {
     let px = x / UNIT;
     let py = y / UNIT;
@@ -142,13 +156,12 @@ fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn mix(from: [u8; 3], to: [u8; 3], t: f32) -> egui::Color32 {
+fn mix(from: [u8; 3], to: [u8; 3], t: f32) -> Hsla {
     let t = t.clamp(0.0, 1.0);
-    egui::Color32::from_rgb(
-        (from[0] as f32 + (to[0] as f32 - from[0] as f32) * t) as u8,
-        (from[1] as f32 + (to[1] as f32 - from[1] as f32) * t) as u8,
-        (from[2] as f32 + (to[2] as f32 - from[2] as f32) * t) as u8,
-    )
+    let r = (from[0] as f32 + (to[0] as f32 - from[0] as f32) * t) / 255.0;
+    let g = (from[1] as f32 + (to[1] as f32 - from[1] as f32) * t) / 255.0;
+    let b = (from[2] as f32 + (to[2] as f32 - from[2] as f32) * t) / 255.0;
+    Rgba { r, g, b, a: 1.0 }.into()
 }
 
 #[cfg(test)]
@@ -158,13 +171,24 @@ mod tests {
     #[test]
     fn exact_slope_matches_the_old_neighbour_estimate() {
         let step = 8.0;
-        for &(x, y, t) in &[(40.0, 80.0, 0.0), (310.0, 620.0, 3.7), (900.0, 15.0, 12.4), (5.0, 1400.0, 40.0)] {
+        for &(x, y, t) in &[
+            (40.0, 80.0, 0.0),
+            (310.0, 620.0, 3.7),
+            (900.0, 15.0, 12.4),
+            (5.0, 1400.0, 40.0),
+        ] {
             let (_, hx, hy) = surface(x, y, t);
             let fx = (height(x + step, y, t) - height(x - step, y, t)) / (2.0 * step);
             let fy = (height(x, y + step, t) - height(x, y - step, t)) / (2.0 * step);
             let scale = fx.abs().max(fy.abs()).max(1e-3);
-            assert!((hx - fx).abs() / scale < 0.03, "x={x} y={y} t={t}: {hx} vs {fx}");
-            assert!((hy - fy).abs() / scale < 0.03, "x={x} y={y} t={t}: {hy} vs {fy}");
+            assert!(
+                (hx - fx).abs() / scale < 0.03,
+                "x={x} y={y} t={t}: {hx} vs {fx}"
+            );
+            assert!(
+                (hy - fy).abs() / scale < 0.03,
+                "x={x} y={y} t={t}: {hy} vs {fy}"
+            );
         }
     }
 

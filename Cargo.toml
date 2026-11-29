@@ -38,8 +38,9 @@ mdns-sd = "0.11"
 # TLS for Google Cast port 8009 connection
 native-tls = "0.2"
 
-# Fenêtre et barre des tâches
-eframe = "0.31"
+# Fenêtre GPU (Direct3D 11 / DirectWrite) et barre des tâches
+gpui = { version = "0.2.2", default-features = false }
+raw-window-handle = "0.6"
 tray-icon = "0.19"
 
 # TLS Cast, au-dessus de native-tls
