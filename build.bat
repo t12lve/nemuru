@@ -39,7 +39,7 @@ if exist "%INNO_PATH%" (
         echo.
         echo ========================================================
         echo   SUCCES ! Installeur disponible dans :
-        echo   dist-installer\Nemuru_Setup_v1.4.1.exe
+        echo   dist-installer\Nemuru_Setup_v1.5.0.exe
         echo ========================================================
     )
 ) else (
