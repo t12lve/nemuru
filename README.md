@@ -60,7 +60,7 @@ Nemuru est une minuterie de coucher pour Windows. On choisit une durée, le volu
 
 Windows 10 ou 11, 64 bits.
 
-1. Télécharger `Nemuru_Setup_v1.5.0.exe` sur la [page des releases](https://github.com/t12lve/nemuru/releases/latest).
+1. Télécharger `Nemuru_Setup_v1.5.1.exe` sur la [page des releases](https://github.com/t12lve/nemuru/releases/latest).
 2. Lancer l'installeur. Il s'installe pour l'utilisateur courant, sans droits d'administrateur.
 3. Nemuru s'ouvre à la fin de l'installation.
 
@@ -214,7 +214,7 @@ ou, si le compilateur est déjà dans le chemin habituel :
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\installer.iss
 ```
 
-Le fichier produit est `dist-installer\Nemuru_Setup_v1.5.0.exe`.
+Le fichier produit est `dist-installer\Nemuru_Setup_v1.5.1.exe`.
 
 Les tests ne touchent ni au son, ni à la veille, ni à la télé :
 

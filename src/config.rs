@@ -7,6 +7,21 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MinimizeBehavior {
+    #[default]
+    Tray,
+    Taskbar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    Tray,
+    Quit,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -19,6 +34,8 @@ pub struct AppConfig {
     pub google_tv_mac: String,
     pub late_fade_minutes: u64,
     pub run_at_startup: bool,
+    pub minimize_behavior: MinimizeBehavior,
+    pub close_behavior: CloseBehavior,
 }
 
 impl Default for AppConfig {
@@ -33,6 +50,8 @@ impl Default for AppConfig {
             google_tv_mac: String::new(),
             late_fade_minutes: 10,
             run_at_startup: false,
+            minimize_behavior: MinimizeBehavior::Tray,
+            close_behavior: CloseBehavior::Ask,
         }
     }
 }

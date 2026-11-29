@@ -9,7 +9,7 @@
 //! Le laiton n'apparaît que sur l'action principale et le focus.
 
 use crate::atv::{self, PairEvent, PairSession, PowerNotice};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CloseBehavior, MinimizeBehavior};
 use crate::fade::{self, FadeCurve};
 use crate::google_tv::{self, CastDevice};
 use crate::logo::Logo;
@@ -143,6 +143,9 @@ struct SleepApp {
     tv_job: Option<TvJob>,
     tv_rx: Option<Receiver<TvReply>>,
     startup: bool,
+    minimize_behavior: MinimizeBehavior,
+    close_behavior: CloseBehavior,
+    close_confirm_open: bool,
     status: String,
     error: String,
     devices: Vec<CastDevice>,
@@ -235,6 +238,9 @@ impl SleepApp {
             tv_job: None,
             tv_rx: None,
             startup: config.run_at_startup,
+            minimize_behavior: config.minimize_behavior,
+            close_behavior: config.close_behavior,
+            close_confirm_open: false,
             status: String::new(),
             error: String::new(),
             devices: Vec::new(),
@@ -308,6 +314,16 @@ impl SleepApp {
             }
         }
 
+        // Réduire en barre des tâches si l'utilisateur a minimisé la fenêtre.
+        if self.window_shown && self.minimize_behavior == MinimizeBehavior::Tray && self.tray.is_some()
+        {
+            if let Some(hwnd) = self.hwnd {
+                if win32_is_iconic(hwnd) {
+                    self.hide_window();
+                }
+            }
+        }
+
         // Rangement automatique dans la zone de notification au lancement du compte.
         let active = self.session.is_active();
         if active && !self.tucked && self.tray.is_some() && self.window_shown {
@@ -329,23 +345,38 @@ impl SleepApp {
     }
 
     fn show_window(&mut self) {
-        self.window_shown = true;
         if let Some(hwnd) = self.hwnd {
             win32_show_window(hwnd, true);
         }
+        self.window_shown = true;
     }
 
     fn handle_close_request(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.session.is_active() && self.tray.is_some() {
-            self.hide_window();
-            return false;
+        match self.close_behavior {
+            CloseBehavior::Ask => {
+                if !self.window_shown {
+                    self.show_window();
+                }
+                self.menu_open = false;
+                self.close_confirm_open = true;
+                cx.notify();
+                false
+            }
+            CloseBehavior::Tray => {
+                if self.tray.is_some() {
+                    self.hide_window();
+                    cx.notify();
+                    false
+                } else {
+                    self.quit(cx);
+                    true
+                }
+            }
+            CloseBehavior::Quit => {
+                self.quit(cx);
+                true
+            }
         }
-        if !self.session.is_active() {
-            self.persist();
-        }
-        self.session.shutdown();
-        cx.quit();
-        true
     }
 
     fn quit(&mut self, cx: &mut Context<Self>) {
@@ -399,6 +430,8 @@ impl SleepApp {
             google_tv_mac: self.mac.clone(),
             late_fade_minutes: late,
             run_at_startup: self.startup,
+            minimize_behavior: self.minimize_behavior,
+            close_behavior: self.close_behavior,
         }
     }
 
@@ -779,6 +812,8 @@ impl SleepApp {
         if key == "escape" {
             if self.menu_open {
                 self.menu_open = false;
+            } else if self.close_confirm_open {
+                self.close_confirm_open = false;
             } else if self.about_open {
                 self.about_open = false;
             } else if self.discover_open {
@@ -962,6 +997,7 @@ impl SleepApp {
 
         // Hors champ texte : Entrée lance le compte quand aucune modale n'est ouverte.
         let modal_open = self.menu_open
+            || self.close_confirm_open
             || self.about_open
             || self.discover_open
             || self.pair_page.is_some()
@@ -1647,6 +1683,9 @@ impl SleepApp {
         if self.menu_open {
             return Some(self.render_menu_overlay(cx));
         }
+        if self.close_confirm_open {
+            return Some(self.render_close_confirm_modal(cx));
+        }
         if self.about_open {
             return Some(self.render_about_modal(cx));
         }
@@ -1660,6 +1699,12 @@ impl SleepApp {
     }
 
     fn render_menu_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let min_tray = self.minimize_behavior == MinimizeBehavior::Tray;
+        let min_taskbar = self.minimize_behavior == MinimizeBehavior::Taskbar;
+        let close_ask = self.close_behavior == CloseBehavior::Ask;
+        let close_tray = self.close_behavior == CloseBehavior::Tray;
+        let close_quit = self.close_behavior == CloseBehavior::Quit;
+
         div()
             .id("menu-scrim")
             .absolute()
@@ -1676,7 +1721,7 @@ impl SleepApp {
                     .absolute()
                     .top(px(64.0))
                     .right(px(22.0))
-                    .w(px(160.0))
+                    .w(px(240.0))
                     .bg(rgb(PAPER_HEX))
                     .border_1()
                     .border_color(rgb(INK_DIM_HEX))
@@ -1701,6 +1746,52 @@ impl SleepApp {
                         },
                     )))
                     .child(div().h(px(1.0)).w_full().bg(rgb(SURFACE_HEX)))
+                    .child(menu_section_label("Bouton Réduire"))
+                    .child(
+                        menu_option("menu-min-tray", "Envoyer en barre des tâches", min_tray)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.minimize_behavior = MinimizeBehavior::Tray;
+                                this.persist();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        menu_option("menu-min-taskbar", "Réduire normalement", min_taskbar)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.minimize_behavior = MinimizeBehavior::Taskbar;
+                                this.persist();
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(SURFACE_HEX)))
+                    .child(menu_section_label("Bouton Fermer"))
+                    .child(
+                        menu_option("menu-close-ask", "Demander confirmation", close_ask).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.close_behavior = CloseBehavior::Ask;
+                                this.persist();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        menu_option("menu-close-tray", "Envoyer en barre des tâches", close_tray)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_behavior = CloseBehavior::Tray;
+                                this.persist();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        menu_option("menu-close-quit", "Quitter directement", close_quit).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.close_behavior = CloseBehavior::Quit;
+                                this.persist();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(SURFACE_HEX)))
                     .child(menu_item("menu-quit", "Quitter").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.menu_open = false;
@@ -1709,6 +1800,75 @@ impl SleepApp {
                     ))),
             )
             .into_any_element()
+    }
+
+    fn render_close_confirm_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.session.is_active();
+        let message = if active {
+            "Un compte est en cours. Quitter annulera l'extinction et rétablira le volume."
+        } else {
+            "Voulez-vous quitter Nemuru ou l'envoyer dans la barre des tâches ?"
+        };
+
+        let mut buttons = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .pt(px(12.0))
+            .child(
+                chip_el("confirm-quit", "Quitter", true).on_click(cx.listener(|this, _, _, cx| {
+                    this.close_confirm_open = false;
+                    this.quit(cx);
+                })),
+            );
+
+        if self.tray.is_some() {
+            buttons = buttons.child(
+                chip_el("confirm-tray", "Barre des tâches", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.close_confirm_open = false;
+                        this.hide_window();
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+
+        buttons = buttons.child(chip_el("confirm-cancel", "Annuler", false).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.close_confirm_open = false;
+                cx.notify();
+            }),
+        ));
+
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .text_color(rgb(INK_HEX))
+                    .child("Fermer Nemuru ?"),
+            )
+            .child(
+                div()
+                    .pt(px(2.0))
+                    .text_size(px(14.0))
+                    .text_color(rgb(INK_DIM_HEX))
+                    .child(message),
+            )
+            .child(buttons);
+
+        modal_shell(
+            "close-confirm-scrim",
+            card.into_any_element(),
+            Some(cx.listener(|this, _, _, cx| {
+                this.close_confirm_open = false;
+                cx.notify();
+            })),
+        )
     }
 
     fn render_about_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2193,6 +2353,53 @@ fn menu_item(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div>
         .child(label)
 }
 
+fn menu_section_label(label: &'static str) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(14.0))
+        .pt(px(8.0))
+        .pb(px(3.0))
+        .text_size(px(12.0))
+        .text_color(rgb(INK_DIM_HEX))
+        .child(label)
+}
+
+fn menu_option(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .cursor(CursorStyle::PointingHand)
+        .w_full()
+        .px(px(14.0))
+        .py(px(7.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(13.0))
+        .text_color(if selected {
+            rgb(INK_HEX)
+        } else {
+            rgb(INK_DIM_HEX)
+        })
+        .hover(|s| s.bg(rgb(SURFACE_HOVER_HEX)).text_color(rgb(INK_HEX)))
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded(px(3.0))
+                .bg(if selected {
+                    rgb(BRASS_HEX)
+                } else {
+                    rgb(SURFACE_HEX)
+                }),
+        )
+        .child(label)
+}
+
 fn render_banner(
     id: &'static str,
     text: &str,
@@ -2564,6 +2771,15 @@ fn extract_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
+fn win32_is_iconic(hwnd_raw: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        IsIconic(hwnd).as_bool()
+    }
+}
+
 fn win32_show_window(hwnd_raw: isize, show: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -2572,10 +2788,10 @@ fn win32_show_window(hwnd_raw: isize, show: bool) {
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
         if show {
-            let _ = ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
+            let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
         } else {
