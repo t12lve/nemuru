@@ -42,7 +42,9 @@ Nemuru est une minuterie de coucher pour Windows. On choisit une durée, le volu
 ## Sommaire
 
 - [Installation](#installation)
+- [Nouveautés de la 1.5.2](#nouveautés-de-la-152)
 - [Nouveautés de la 1.4.0](#nouveautés-de-la-140)
+- [Journal des versions](CHANGELOG.md)
 - [Utilisation](#utilisation)
 - [Clavier et souris](#clavier-et-souris)
 - [Le volume](#le-volume)
@@ -67,6 +69,16 @@ Windows 10 ou 11, 64 bits.
 L'installeur n'est pas signé. Windows SmartScreen peut afficher « Windows a protégé votre ordinateur » : **Informations complémentaires**, puis **Exécuter quand même**.
 
 La désinstallation passe par les paramètres de Windows. Elle retire aussi les réglages et le journal.
+
+## Nouveautés de la 1.5.2
+
+**La durée se saisit librement.**
+- Un clic dans le champ de durée n'était pas conservé : la saisie au clavier était ignorée et seuls les raccourcis 15, 30, 45, 60 et 90 minutes fonctionnaient. C'est corrigé.
+- Après un clic, la première touche remplace la valeur affichée. Taper `25` sur `45` donne bien 25 minutes. Le champ **Pendant** et l'adresse de la télé suivent la même règle.
+- Sur un clavier AZERTY, la rangée des chiffres entre les chiffres avec ou sans Verr. Maj. : `&é"'(-è_çà` donnent `1234567890`.
+- La durée reste comprise entre 1 et 480 minutes.
+
+L'historique complet est dans le [journal des versions](CHANGELOG.md).
 
 ## Nouveautés de la 1.4.0
 
@@ -104,7 +116,7 @@ La désinstallation passe par les paramètres de Windows. Elle retire aussi les 
 
 La fenêtre s'ouvre sans rien lancer. Le compte à rebours commence seulement avec **Commencer**.
 
-1. Choisir une durée. Les raccourcis sont 15, 30, 45, 60 et 90 minutes. Le champ à côté accepte une valeur de 1 à 480.
+1. Choisir une durée. Les raccourcis sont 15, 30, 45, 60 et 90 minutes. Le champ à côté accepte une valeur de 1 à 480 : cliquez dedans puis tapez, la première touche remplace la durée affichée.
 2. Choisir la courbe de baisse, puis l'action de fin.
 3. **Commencer**.
 
@@ -252,6 +264,7 @@ cargo run
 | `src/update.rs` | Mise à jour depuis les releases GitHub. |
 | `src/config.rs` | Réglages. |
 | `src/startup.rs` | Ouverture au démarrage de Windows. |
+| `CHANGELOG.md` | Journal des versions. |
 | `docs/` | Site GitHub Pages et images de ce fichier. |
 
 ## Licence
