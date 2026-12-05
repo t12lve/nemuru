@@ -50,8 +50,8 @@ impl AudioController {
     }
 
     pub fn restore(&self, saved: SavedAudio) -> Result<()> {
-        self.set_mute(saved.muted)?;
         self.set_volume(saved.volume)?;
+        self.set_mute(saved.muted)?;
         Ok(())
     }
 

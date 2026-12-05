@@ -42,6 +42,7 @@ Nemuru est une minuterie de coucher pour Windows. On choisit une durée, le volu
 ## Sommaire
 
 - [Installation](#installation)
+- [Nouveautés de la 1.5.3](#nouveautés-de-la-153)
 - [Nouveautés de la 1.5.2](#nouveautés-de-la-152)
 - [Nouveautés de la 1.4.0](#nouveautés-de-la-140)
 - [Journal des versions](CHANGELOG.md)
@@ -62,13 +63,19 @@ Nemuru est une minuterie de coucher pour Windows. On choisit une durée, le volu
 
 Windows 10 ou 11, 64 bits.
 
-1. Télécharger `Nemuru_Setup_v1.5.2.exe` sur la [page des releases](https://github.com/t12lve/nemuru/releases/latest).
+1. Télécharger `Nemuru_Setup_v1.5.3.exe` sur la [page des releases](https://github.com/t12lve/nemuru/releases/latest).
 2. Lancer l'installeur. Il s'installe pour l'utilisateur courant, sans droits d'administrateur.
 3. Nemuru s'ouvre à la fin de l'installation.
 
 L'installeur n'est pas signé. Windows SmartScreen peut afficher « Windows a protégé votre ordinateur » : **Informations complémentaires**, puis **Exécuter quand même**.
 
 La désinstallation passe par les paramètres de Windows. Elle retire aussi les réglages et le journal.
+
+## Nouveautés de la 1.5.3
+
+**Le volume revient bien au niveau d'avant à la sortie de veille.**
+- Au réveil (veille ou hibernation), Nemuru recrée un contrôleur audio neuf, réessaie tant que le périphérique audio se réinitialise, et vérifie que Windows ne remet pas le volume à zéro dans la seconde qui suit.
+- Le niveau de volume est désormais appliqué avant de lever le mode muet lors de la restauration.
 
 ## Nouveautés de la 1.5.2
 
@@ -226,7 +233,7 @@ ou, si le compilateur est déjà dans le chemin habituel :
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\installer.iss
 ```
 
-Le fichier produit est `dist-installer\Nemuru_Setup_v1.5.2.exe`.
+Le fichier produit est `dist-installer\Nemuru_Setup_v1.5.3.exe`.
 
 Les tests ne touchent ni au son, ni à la veille, ni à la télé :
 

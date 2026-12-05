@@ -2,6 +2,13 @@
 
 Les notes détaillées et les installeurs sont sur la [page des releases](https://github.com/t12lve/nemuru/releases).
 
+## 1.5.3 — 5 décembre 2026
+
+**Correctifs**
+
+- Rétablissement fiable du volume après une mise en veille ou une hibernation : recrée un contrôleur audio neuf au réveil (au lieu de réutiliser l'ancien handle COM potentiellement invalidé), réessaie le temps que le périphérique se réinitialise et vérifie que Windows ne le remet pas à zéro tardivement.
+- Applique le niveau de volume avant de lever le mode muet lors de la restauration.
+
 ## 1.5.2 — 29 novembre 2026
 
 **Correctifs**

@@ -234,6 +234,13 @@ fn worker(
     }
 
     let saved = audio.as_ref().and_then(|audio| audio.capture().ok());
+    if let Some(s) = saved {
+        log::info!(
+            "Volume initial mémorisé : {:.0} % (muet={})",
+            s.volume * 100.0,
+            s.muted
+        );
+    }
     let total = Duration::from_secs(config.duration_minutes.clamp(1, 480) * 60);
 
     if audio.is_none() {
@@ -259,8 +266,8 @@ fn worker(
 
     match outcome {
         Outcome::Cancelled => {
-            if let (Some(audio), Some(saved)) = (audio.as_ref(), saved) {
-                let _ = audio.restore(saved);
+            if let Some(saved) = saved {
+                restore_with_fallback(audio.as_ref(), saved);
             }
             let mut text = String::from(if saved.is_some() {
                 "Annulé. Le volume est rétabli."
@@ -278,8 +285,8 @@ fn worker(
             }
             let tv_note = tv_note.unwrap_or_default();
             if cancel.load(Ordering::SeqCst) {
-                if let (Some(audio), Some(saved)) = (audio.as_ref(), saved) {
-                    let _ = audio.restore(saved);
+                if let Some(saved) = saved {
+                    restore_with_fallback(audio.as_ref(), saved);
                 }
                 let mut text = String::from(if saved.is_some() {
                     "Annulé. Le volume est rétabli."
@@ -330,8 +337,8 @@ fn worker(
                 }
                 SleepAction::Shutdown => {
                     if let Err(err) = action_result {
-                        if let (Some(audio), Some(saved)) = (audio.as_ref(), saved) {
-                            let _ = audio.restore(saved);
+                        if let Some(saved) = saved {
+                            restore_with_fallback(audio.as_ref(), saved);
                         }
                         finish_idle(
                             &shared,
@@ -341,19 +348,21 @@ fn worker(
                     }
                 }
                 SleepAction::Sleep | SleepAction::Hibernate => {
-                    if let (Some(audio), Some(saved)) = (audio.as_ref(), saved) {
-                        let _ = audio.restore(saved);
-                    }
+                    let restored = saved
+                        .map(|s| restore_after_wake(audio.as_ref(), s, &cancel))
+                        .unwrap_or(false);
                     let mut text = match action_result {
                         Ok(()) => {
-                            if saved.is_some() {
+                            if restored {
                                 String::from("Le volume est rétabli.")
+                            } else if saved.is_some() {
+                                String::from("Impossible de rétablir le volume après la veille.")
                             } else {
                                 String::from("La veille est terminée.")
                             }
                         }
                         Err(err) => {
-                            if saved.is_some() {
+                            if restored {
                                 format!("La veille a échoué ({err}). Le volume est rétabli.")
                             } else {
                                 format!("La veille a échoué ({err}).")
@@ -526,9 +535,103 @@ fn apply_duration_delta(total: Duration, elapsed: Duration, delta_secs: i64) -> 
     Duration::from_secs(next as u64)
 }
 
+fn restore_with_fallback(audio: Option<&AudioController>, saved: SavedAudio) -> bool {
+    if let Some(ctrl) = audio {
+        if ctrl.restore(saved).is_ok() {
+            return true;
+        }
+    }
+    if let Ok(fresh) = AudioController::new() {
+        return fresh.restore(saved).is_ok();
+    }
+    false
+}
+
+/// Rétablit le volume après une mise en veille ou une hibernation.
+/// Recrée un contrôleur audio neuf (l'ancien handle COM devient souvent invalide
+/// pendant la veille) et réessaie le temps que le périphérique se réinitialise,
+/// puis vérifie une seconde fois au cas où Windows réappliquerait 0 % tardivement.
+fn restore_after_wake(
+    fallback: Option<&AudioController>,
+    saved: SavedAudio,
+    cancel: &AtomicBool,
+) -> bool {
+    const MAX_ATTEMPTS: usize = 25;
+    const RETRY_DELAY: Duration = Duration::from_millis(400);
+    const CONFIRM_DELAY: Duration = Duration::from_millis(800);
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let fresh = AudioController::new().ok();
+        let ctrl = fresh.as_ref().or(fallback);
+        if let Some(ctrl) = ctrl {
+            if let Err(err) = ctrl.restore(saved) {
+                log::warn!("Tentative {} de rétablissement audio échouée : {err}", attempt + 1);
+            } else if let (Ok(vol), Ok(muted)) = (ctrl.get_volume(), ctrl.get_mute()) {
+                if is_audio_restored(saved, vol, muted) {
+                    log::info!(
+                        "Volume rétabli après veille : {:.0} % (muet={}).",
+                        vol * 100.0,
+                        muted
+                    );
+                    for _ in 0..2 {
+                        if !sleep_cancelable(CONFIRM_DELAY, cancel) {
+                            break;
+                        }
+                        let check_fresh = AudioController::new().ok();
+                        let check_ctrl = check_fresh.as_ref().or(fallback);
+                        if let Some(check_ctrl) = check_ctrl {
+                            if let (Ok(v), Ok(m)) = (check_ctrl.get_volume(), check_ctrl.get_mute()) {
+                                if needs_wake_reapply(saved, v, m) {
+                                    log::warn!(
+                                        "Volume retombé après réveil ({:.0} %, muet={}), nouvelle restauration.",
+                                        v * 100.0,
+                                        m
+                                    );
+                                    let _ = check_ctrl.restore(saved);
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    return true;
+                }
+            }
+        }
+        if !sleep_cancelable(RETRY_DELAY, cancel) {
+            break;
+        }
+    }
+    log::warn!("Impossible de rétablir le volume après la veille.");
+    false
+}
+
+fn sleep_cancelable(duration: Duration, cancel: &AtomicBool) -> bool {
+    let step = Duration::from_millis(200);
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if cancel.load(Ordering::SeqCst) {
+            return false;
+        }
+        let chunk = remaining.min(step);
+        std::thread::sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+    !cancel.load(Ordering::SeqCst)
+}
+
+fn is_audio_restored(saved: SavedAudio, volume: f32, muted: bool) -> bool {
+    (volume - saved.volume).abs() <= 0.02 && muted == saved.muted
+}
+
+fn needs_wake_reapply(saved: SavedAudio, volume: f32, muted: bool) -> bool {
+    muted != saved.muted || (saved.volume > 0.02 && volume <= 0.02)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::apply_duration_delta;
+    use super::{apply_duration_delta, is_audio_restored, needs_wake_reapply};
+    use crate::audio::SavedAudio;
     use std::time::Duration;
 
     #[test]
@@ -547,5 +650,35 @@ mod tests {
 
         let floored = apply_duration_delta(Duration::from_secs(12 * 60), Duration::from_secs(10 * 60), -5 * 60);
         assert_eq!(floored, Duration::from_secs(11 * 60));
+    }
+
+    #[test]
+    fn audio_restored_checks_volume_and_mute() {
+        let saved = SavedAudio {
+            volume: 0.45,
+            muted: false,
+        };
+        assert!(is_audio_restored(saved, 0.45, false));
+        assert!(is_audio_restored(saved, 0.46, false));
+        assert!(!is_audio_restored(saved, 0.0, false));
+        assert!(!is_audio_restored(saved, 0.45, true));
+    }
+
+    #[test]
+    fn wake_reapply_catches_zero_or_mute_without_fighting_user() {
+        let saved = SavedAudio {
+            volume: 0.45,
+            muted: false,
+        };
+        assert!(needs_wake_reapply(saved, 0.0, false));
+        assert!(needs_wake_reapply(saved, 0.45, true));
+        assert!(!needs_wake_reapply(saved, 0.45, false));
+        assert!(!needs_wake_reapply(saved, 0.65, false));
+
+        let zero_saved = SavedAudio {
+            volume: 0.0,
+            muted: false,
+        };
+        assert!(!needs_wake_reapply(zero_saved, 0.0, false));
     }
 }
