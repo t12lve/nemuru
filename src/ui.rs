@@ -124,6 +124,7 @@ struct SleepApp {
     hwnd: Option<isize>,
     started_at: Instant,
     last_tick: Instant,
+    last_muted_poll: Instant,
     displayed_minutes: f32,
     logo_progress: f32,
     logo_hovered: bool,
@@ -220,6 +221,7 @@ impl SleepApp {
             hwnd,
             started_at: now,
             last_tick: now,
+            last_muted_poll: now,
             displayed_minutes: initial_minutes,
             logo_progress: preview_progress().unwrap_or(1.0),
             logo_hovered: false,
@@ -279,6 +281,12 @@ impl SleepApp {
         self.last_tick = now;
 
         self.session.poll();
+        if self.session.view().phase == Phase::Muted
+            && self.last_muted_poll.elapsed() >= Duration::from_secs(1)
+        {
+            self.last_muted_poll = now;
+            self.session.poll_muted_audio();
+        }
         self.poll_discover();
         self.poll_pairing();
         self.poll_tv();

@@ -2,7 +2,7 @@
 ; Les chemins sont relatifs à ce fichier (dossier installer/).
 
 #define MyAppName "Nemuru"
-#define MyAppVersion "1.5.3"
+#define MyAppVersion "1.5.4"
 #define MyAppPublisher "Nemuru"
 #define MyAppExeName "nemuru.exe"
 

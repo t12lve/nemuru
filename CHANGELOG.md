@@ -2,6 +2,13 @@
 
 Les notes détaillées et les installeurs sont sur la [page des releases](https://github.com/t12lve/nemuru/releases).
 
+## 1.5.4 — 19 décembre 2026
+
+**Correctifs**
+
+- Détection automatique en phase « Rétablir le son » lorsque le volume Windows est déjà revenu à son niveau d'origine (par exemple au réveil du PC).
+- Le bouton **Rétablir le son** réessaie le rétablissement audio avant d'effacer l'état mémorisé, affiche un message si le périphérique n'est pas prêt, et ne reste plus bloqué si aucun niveau n'était mémorisé.
+
 ## 1.5.3 — 5 décembre 2026
 
 **Correctifs**

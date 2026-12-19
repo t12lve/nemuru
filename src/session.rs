@@ -177,12 +177,67 @@ impl Session {
         if self.is_active() {
             return;
         }
-        if self.restore_saved() {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let saved = lock(&self.shared).saved;
+        match saved {
+            Some(s) => {
+                if restore_manual(s) {
+                    let mut shared = lock(&self.shared);
+                    shared.saved = None;
+                    shared.view.phase = Phase::Idle;
+                    shared.view.notice = "Le volume est rétabli.".into();
+                    shared.view.volume_percent = None;
+                    shared.view.cancellable = false;
+                } else {
+                    let mut shared = lock(&self.shared);
+                    shared.view.notice =
+                        "Impossible de rétablir le volume pour l'instant. Réessayez.".into();
+                }
+            }
+            None => {
+                let mut shared = lock(&self.shared);
+                shared.view.phase = Phase::Idle;
+                shared.view.notice.clear();
+                shared.view.volume_percent = None;
+                shared.view.cancellable = false;
+            }
+        }
+        if let Some(r) = &self.repaint {
+            r();
+        }
+    }
+
+    /// Vérifie en phase `Muted` si le volume Windows est déjà revenu à la normale
+    /// (par exemple au réveil du PC ou après un ajustement manuel).
+    pub fn poll_muted_audio(&mut self) {
+        let saved = {
+            let shared = lock(&self.shared);
+            if shared.view.phase != Phase::Muted {
+                return;
+            }
+            shared.saved
+        };
+        let Ok(audio) = AudioController::new() else {
+            return;
+        };
+        let (Ok(vol), Ok(muted)) = (audio.get_volume(), audio.get_mute()) else {
+            return;
+        };
+        if is_sound_already_back(saved, vol, muted) {
             let mut shared = lock(&self.shared);
-            shared.view.phase = Phase::Idle;
-            shared.view.notice = "Le volume est rétabli.".into();
-            shared.view.volume_percent = None;
-            shared.view.cancellable = false;
+            if shared.view.phase == Phase::Muted {
+                shared.saved = None;
+                shared.view.phase = Phase::Idle;
+                shared.view.notice = "Le volume est déjà rétabli.".into();
+                shared.view.volume_percent = None;
+                shared.view.cancellable = false;
+            }
+            drop(shared);
+            if let Some(r) = &self.repaint {
+                r();
+            }
         }
     }
 
@@ -324,15 +379,19 @@ fn worker(
                         Err(err) => format!("L'écran n'a pas pu s'éteindre ({err})."),
                     };
                     notice.push_str(&tv_note);
-                    let mut shared = lock(&shared);
-                    shared.saved = saved;
-                    shared.view.phase = Phase::Muted;
-                    shared.view.cancellable = false;
-                    shared.view.volume_percent = if saved.is_some() { Some(0) } else { None };
-                    shared.view.notice = notice;
-                    drop(shared);
-                    if let Some(r) = &repaint {
-                        r();
+                    if saved.is_some() {
+                        let mut shared = lock(&shared);
+                        shared.saved = saved;
+                        shared.view.phase = Phase::Muted;
+                        shared.view.cancellable = false;
+                        shared.view.volume_percent = Some(0);
+                        shared.view.notice = notice;
+                        drop(shared);
+                        if let Some(r) = &repaint {
+                            r();
+                        }
+                    } else {
+                        finish_idle(&shared, &notice, repaint.as_ref());
                     }
                 }
                 SleepAction::Shutdown => {
@@ -535,6 +594,34 @@ fn apply_duration_delta(total: Duration, elapsed: Duration, delta_secs: i64) -> 
     Duration::from_secs(next as u64)
 }
 
+fn restore_manual(saved: SavedAudio) -> bool {
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_DELAY: Duration = Duration::from_millis(150);
+
+    for attempt in 0..MAX_ATTEMPTS {
+        if let Ok(ctrl) = AudioController::new() {
+            if let (Ok(vol), Ok(muted)) = (ctrl.get_volume(), ctrl.get_mute()) {
+                if is_audio_restored(saved, vol, muted) {
+                    return true;
+                }
+            }
+            if let Err(err) = ctrl.restore(saved) {
+                log::warn!("Échec du rétablissement manuel (tentative {}) : {err}", attempt + 1);
+            } else {
+                match (ctrl.get_volume(), ctrl.get_mute()) {
+                    (Ok(vol), Ok(muted)) if is_audio_restored(saved, vol, muted) => return true,
+                    (Ok(_), Ok(_)) => {}
+                    _ => return true,
+                }
+            }
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(RETRY_DELAY);
+        }
+    }
+    false
+}
+
 fn restore_with_fallback(audio: Option<&AudioController>, saved: SavedAudio) -> bool {
     if let Some(ctrl) = audio {
         if ctrl.restore(saved).is_ok() {
@@ -624,13 +711,31 @@ fn is_audio_restored(saved: SavedAudio, volume: f32, muted: bool) -> bool {
     (volume - saved.volume).abs() <= 0.02 && muted == saved.muted
 }
 
+fn is_sound_already_back(saved: Option<SavedAudio>, volume: f32, muted: bool) -> bool {
+    if muted {
+        return false;
+    }
+    match saved {
+        Some(s) => {
+            if s.volume <= 0.02 {
+                !s.muted && volume > 0.02
+            } else {
+                is_audio_restored(s, volume, muted)
+            }
+        }
+        None => volume > 0.02,
+    }
+}
+
 fn needs_wake_reapply(saved: SavedAudio, volume: f32, muted: bool) -> bool {
     muted != saved.muted || (saved.volume > 0.02 && volume <= 0.02)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_duration_delta, is_audio_restored, needs_wake_reapply};
+    use super::{
+        apply_duration_delta, is_audio_restored, is_sound_already_back, needs_wake_reapply,
+    };
     use crate::audio::SavedAudio;
     use std::time::Duration;
 
@@ -680,5 +785,20 @@ mod tests {
             muted: false,
         };
         assert!(!needs_wake_reapply(zero_saved, 0.0, false));
+    }
+
+    #[test]
+    fn sound_already_back_detects_restored_level() {
+        let saved = Some(SavedAudio {
+            volume: 0.45,
+            muted: false,
+        });
+        assert!(is_sound_already_back(saved, 0.45, false));
+        assert!(is_sound_already_back(saved, 0.46, false));
+        assert!(!is_sound_already_back(saved, 0.0, false));
+        assert!(!is_sound_already_back(saved, 0.20, false));
+        assert!(!is_sound_already_back(saved, 0.45, true));
+        assert!(is_sound_already_back(None, 0.30, false));
+        assert!(!is_sound_already_back(None, 0.0, false));
     }
 }
